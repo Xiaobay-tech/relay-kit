@@ -1,0 +1,237 @@
+#!/usr/bin/python3
+"""Probe each deployed protocol from the VPS using an isolated local client."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+
+ROOT = Path("/etc/proxy")
+RESULT = Path("/var/lib/proxy/selftest.json")
+LINKS = ("reality",)
+URL = "https://www.gstatic.com/generate_204"
+QUIET = {"stdin": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+ENV = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+
+
+def save(state):
+    with tempfile.NamedTemporaryFile(mode="w", dir=RESULT.parent, delete=False) as out:
+        tmp = Path(out.name)
+        try:
+            json.dump(state, out, ensure_ascii=False, indent=2)
+            out.flush()
+            os.fsync(out.fileno())
+            os.replace(tmp, RESULT)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def curl(args):
+    cmd = ["/usr/bin/curl", "-q", "-4", "-s", "--connect-timeout", "5", "--max-time", "9"]
+    result = subprocess.run(cmd + args, stdout=subprocess.PIPE, env=ENV, timeout=12, **QUIET)
+    return result.returncode, result.stdout
+
+
+def http_status(url, args=()):
+    code, output = curl(["--output", "/dev/null", "--write-out", "%{http_code}", *args, "--", url])
+    return int(output) if code == 0 and output.isdigit() else 0
+
+
+def xray_config(s, mode, port):
+    creds = s["users"]["_selftest"]
+    vless = {"id": creds["uuid"], "encryption": "none", "port": 443}
+    if mode == "reality":
+        vless.update(address=s["vps_ip"], port=int(s.get("reality_port", s.get("direct_port", 443))), flow="xtls-rprx-vision")
+        stream = {"network": "raw", "security": "reality", "realitySettings": {
+            "serverName": s["reality_sni"], "fingerprint": "chrome",
+            "password": s["reality_public"], "shortId": s["short_id"]}}
+    return {"log": {"loglevel": "none"}, "inbounds": [
+        {"listen": "127.0.0.1", "port": port, "protocol": "socks",
+         "settings": {"auth": "noauth", "udp": False}}],
+        "outbounds": [{"protocol": "vless", "settings": vless, "streamSettings": stream}]}
+
+
+def run_client(s, mode, folder):
+    with socket.socket() as reservation:
+        reservation.bind(("127.0.0.1", 0))
+        port = reservation.getsockname()[1]
+    binary = shutil.which("xray") or "/usr/local/bin/xray"
+    cfg = folder / "xray.json"
+    cfg.write_text(json.dumps(xray_config(s, mode, port)))
+    args = [binary, "run", "-c", str(cfg)]
+    proc = subprocess.Popen(args, env=ENV, stdout=subprocess.DEVNULL, **QUIET)
+    try:
+        deadline = time.monotonic() + 4
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                    pass
+            except OSError:
+                time.sleep(0.1)
+                continue
+            status = http_status(URL, ["--noproxy", "", "--socks5-hostname", f"127.0.0.1:{port}"])
+            return status == 204, status, "收到 HTTP 204" if status == 204 else "未收到 HTTP 204"
+        return None, 0, "临时客户端未进入监听状态"
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        cfg.unlink(missing_ok=True)
+
+
+def probe(s, mode, folder):
+    begin = time.monotonic()
+    try:
+        ok, status, detail = run_client(s, mode, folder)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        ok, status, detail = None, 0, "自检客户端、凭据或证书读取异常"
+    return {"ok": ok, "http_status": status, "elapsed_ms": round((time.monotonic()-begin)*1000),
+            "diagnosis": detail}
+
+
+def diagnose(link, s, probes, folder):
+    if link == "reality":
+        host, port = s["reality_dest"].rsplit(":", 1)
+        sni = s["reality_sni"]
+        target = http_status(f"https://{sni}:{port}/", [
+            "--noproxy", "*", "--head", "--tlsv1.3", "--connect-to", f"{sni}:{port}:{host}:{port}"])
+        probes["reality_target_http"] = target
+        if not target:
+            return None, "Reality 伪装目标不可用，需要更换。请先核对目标证书与网络"
+    if not probes.get("direct_204"):
+        return None, "VPS 直连测试网址也未收到 204，请排查出口和测试网址"
+    if link == "reality":
+        return "xray", "伪装目标可以访问，Reality 连接失败"
+    return None, "无法定位故障"
+
+
+def notify(message):
+    settings = ROOT / "notify.env"
+    if not settings.is_file():
+        return
+    try:
+        values = {}
+        for line in settings.read_text().splitlines():
+            key, sep, val = line.strip().partition("=")
+            if sep:
+                values[key] = val.strip().strip("'\"")
+        bot, chat = values.get("TG_BOT_TOKEN", ""), values.get("TG_CHAT_ID", "")
+        if not bot or not chat:
+            return
+        if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+", bot):
+            raise ValueError()
+        payload = urlencode({"chat_id": chat, "text": message}).encode()
+        req = Request(f"https://api.telegram.org/bot{bot}/sendMessage", data=payload)
+        with urlopen(req, timeout=6) as response:
+            if not json.load(response).get("ok"):
+                raise ValueError()
+    except Exception:
+        # HTTP exceptions may contain the entire bot URL.
+        print("Telegram 通知未送达，请检查 notify.env 与 Telegram 连接。", file=sys.stderr)
+
+
+def execute(s, previous, check_only, folder):
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    restarts = {unit: stamp for unit, stamp in previous.get("restarts", {}).items()
+                if unit in ("xray", "caddy")}
+    result = {"time": now, "links": {}, "probes": {}, "restarts": restarts}
+    previous_links = previous.get("links", {})
+    messages, actions = [], {}
+    for link in LINKS:
+        current = probe(s, link, folder)
+        result["links"][link] = current
+        prior = previous_links.get(link, {})
+        count = prior.get("failures", 0) + 1 if current["ok"] is False else 0
+        current["failures"] = count
+        current["unknowns"] = prior.get("unknowns", 0) + 1 if current["ok"] is None else 0
+        sample = {"time": now, **{k: current[k] for k in ("ok", "http_status", "elapsed_ms")}}
+        current["history"] = [*prior.get("history", [])[-11:], sample]
+        current["incident"] = prior.get("incident", False)
+        if current["unknowns"] >= 2 and not current["incident"]:
+            current["incident"] = True
+            messages.append(f"{link} 连续两次无法自检。{current['diagnosis']}。")
+        if current["ok"] and current["incident"]:
+            current["incident"] = False
+            messages.append(f"{link} 已恢复，HTTP 204。")
+    if check_only:
+        return result
+    failed = [name for name in LINKS if result["links"][name]["failures"] >= 2]
+    if failed:
+        result["probes"]["direct_204"] = http_status(URL, ["--noproxy", "*"]) == 204
+    for name in failed:
+        item = result["links"][name]
+        unit, reason = diagnose(name, s, result["probes"], folder)
+        item["diagnosis"] = reason
+        if not item["incident"]:
+            messages.append(f"{name} 连续失败。{reason}。")
+        item["incident"] = True
+        if unit:
+            actions.setdefault(unit, []).append(name)
+    for unit, names in actions.items():
+        epoch = time.time()
+        if epoch - result["restarts"].get(unit, 0) < 1800:
+            action = f"{unit} 在 30 分钟冷却期内"
+        else:
+            result["restarts"][unit] = epoch
+            save(result)  # Reserve cooldown before any side effect.
+            try:
+                proc = subprocess.run(["/usr/bin/systemctl", "restart", unit],
+                                      stdout=subprocess.DEVNULL, timeout=15, **QUIET)
+                action = f"已重启 {unit}" if proc.returncode == 0 else f"{unit} 重启失败"
+            except (OSError, subprocess.TimeoutExpired):
+                action = f"{unit} 重启结果未知"
+        for name in names:
+            result["links"][name]["action"] = action
+    save(result)
+    if messages:
+        notify("\n".join(messages))
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-only", action="store_true", help="仅检查当前链路，不累计失败或重启")
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        raise ValueError("需要 root")
+    os.umask(0o077)
+    RESULT.parent.mkdir(parents=True, exist_ok=True)
+    with (open("/run/lock/proxyctl.lock", "a") as manager_lock,
+          open("/run/lock/proxy-selftest.lock", "a") as lock):
+        fcntl.flock(manager_lock, fcntl.LOCK_SH)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        s = json.loads((ROOT / "state.json").read_text())
+        previous = json.loads(RESULT.read_text()) if RESULT.exists() else {}
+        with tempfile.TemporaryDirectory(dir="/run", prefix="proxy-selftest-") as tmp:
+            result = execute(s, previous, args.check_only, Path(tmp))
+    for link, item in result["links"].items():
+        label = {True: "通过", False: "失败", None: "无法判定"}[item["ok"]]
+        print(f"{link} {label}，HTTP {item['http_status']}，{item['elapsed_ms']}ms。{item['diagnosis']}")
+    return 0 if all(i["ok"] is True for i in result["links"].values()) else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as error:
+        print(f"自检未完成（{type(error).__name__}）。请检查状态文件和运行环境。", file=sys.stderr)
+        sys.exit(2)

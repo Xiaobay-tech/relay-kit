@@ -1,0 +1,769 @@
+#!/usr/bin/python3 -B
+"""Manage the REALITY and CDN deployment on Debian. Run as root."""
+import argparse
+import ctypes
+import datetime as dt
+import fcntl
+import grp
+import ipaddress
+import json
+import os
+from pathlib import Path, PurePosixPath
+import pwd
+import re
+import secrets
+import shutil
+import ssl
+import stat
+import string
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+
+import yaml
+import proxy_render as render
+
+
+ROOT = Path("/etc/proxy")
+HISTORY = ROOT / "backup"
+SUB = Path("/srv/sub")
+CADDY = Path("/etc/caddy/Caddyfile")
+XRAY = Path("/usr/local/etc/xray/config.json")
+SERVICES = ("xray", "caddy")
+MANAGED = {XRAY: "xray", CADDY: "caddy",
+           CADDY.parent / "certs/origin.pem": "caddy", CADDY.parent / "certs/origin.key": "caddy"}
+USER = re.compile(r"[a-z][a-z0-9_-]*")
+TOKEN = re.compile(r"[0-9a-f]{32}")
+KEY = re.compile(r"[A-Za-z0-9_-]{43}")
+STAMP = re.compile(r"\d{8}T\d{12}Z-[0-9a-f]{8}")
+INTERNAL = "_selftest"
+ALPHABET = string.ascii_letters + string.digits
+CERTS = ("origin.pem", "origin.key")
+DEFAULT_REALITY_PORT = 24443
+SNAPSHOT_FORMAT = 2
+
+
+class Failure(Exception):
+    """Only raise with operator-safe descriptions."""
+
+
+def need(condition, message):
+    if not condition:
+        raise Failure(message)
+
+
+def run(args, label, timeout=120, **kwargs):
+    try:
+        result = subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, timeout=timeout, **kwargs)
+    except (OSError, subprocess.TimeoutExpired):
+        raise Failure(label + " 无法执行或超时") from None
+    need(result.returncode == 0, label + " 失败")
+    return result.stdout
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def mkdir(path, mode=0o700):
+    path.mkdir(mode=mode, parents=True, exist_ok=True)
+    need(path.is_dir() and not path.is_symlink(), "目录类型异常")
+
+
+def atom(path, data, mode=0o600, uid=0, gid=0):
+    if isinstance(data, str):
+        data = data.encode()
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".proxy-", delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            f.write(data)
+            f.flush()
+            os.fchown(f.fileno(), uid, gid)
+            os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+            os.replace(tmp, path)
+            sync_dir(path.parent)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def same(path, data, mode, uid, gid):
+    if not path.exists() or path.is_symlink():
+        return False
+    st = path.stat()
+    need(stat.S_ISREG(st.st_mode), "配置路径并非常规文件")
+    return (st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode), path.read_bytes()) == (uid, gid, mode, data)
+
+
+def exists(path):
+    return os.path.lexists(path)
+
+
+def remove(path):
+    if path.is_symlink() or not path.is_dir():
+        path.unlink(missing_ok=True)
+    else:
+        shutil.rmtree(path)
+
+
+def swap(source, dest):
+    """Atomically replace a regular file or a nonempty directory on the same filesystem."""
+    if not exists(dest):
+        os.rename(source, dest)
+    else:
+        fn = ctypes.CDLL(None, use_errno=True).renameat2
+        if fn(-100, os.fsencode(source), -100, os.fsencode(dest), 2):
+            raise OSError(ctypes.get_errno(), "atomic exchange failed")
+    sync_dir(dest.parent)
+
+
+def clone(src, dst):
+    run(["cp", "-a", "--reflink=auto", "--", src, dst], "备份或恢复文件", timeout=900)
+
+
+def replace_copy(src, dst):
+    if not exists(src):
+        remove(dst)
+        sync_dir(dst.parent)
+        return
+    with tempfile.TemporaryDirectory(dir=dst.parent, prefix=".proxy-") as td:
+        tmp = Path(td) / "copy"
+        clone(src, tmp)
+        swap(tmp, dst)
+
+
+def stamp():
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S%fZ") + "-" + secrets.token_hex(4)
+
+
+def active(name):
+    return subprocess.run(["systemctl", "is-active", "--quiet", name], timeout=20,
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def unit_identity(service):
+    def prop(field):
+        return run(["systemctl", "show", "--value", "-p", field, service], "读取服务身份").decode().strip()
+    need(prop("LoadState") == "loaded", service + " unit 未加载，请先运行 bootstrap")
+    account = prop("User") or "root"
+    user = pwd.getpwuid(int(account)) if account.isdecimal() else pwd.getpwnam(account)
+    group = prop("Group")
+    gid = (int(group) if group.isdecimal() else grp.getgrnam(group).gr_gid) if group else user.pw_gid
+    return user.pw_uid, gid
+
+
+def set_services(services, previous=None):
+    need(set(services) <= set(SERVICES), "快照服务与当前部署不兼容")
+    for name in services:
+        action = "restart" if previous is None or previous[name] else "stop"
+        run(["systemctl", action, name], action + " " + name)
+    if services:
+        time.sleep(3)
+    for name in services:
+        need(active(name) == (previous is None or previous[name]), name + " 服务状态异常")
+
+
+def copy_master(source, dest, *, replace=False):
+    """HISTORY deliberately survives restore. All other top-level entries are replaced."""
+    if replace:
+        for p in dest.iterdir():
+            if p.name != "backup" and not exists(source / p.name):
+                remove(p)
+    for p in source.iterdir():
+        if p.name == "backup":
+            continue
+        if replace:
+            replace_copy(p, dest / p.name)
+        else:
+            clone(p, dest / p.name)
+
+
+def snapshot():
+    bucket = Path(tempfile.mkdtemp(prefix=".capture-", dir=HISTORY))
+    try:
+        master = bucket / "master"
+        master.mkdir()
+        copy_master(ROOT, master)
+        for path in (*MANAGED, SUB):
+            if exists(path):
+                to = bucket / "live" / path.relative_to("/")
+                to.parent.mkdir(parents=True, exist_ok=True)
+                clone(path, to)
+        # Never label the raw output of an earlier renderer safe for rollback.
+        # Build the public part in this private snapshot from already-issued identities.
+        web_root = bucket / "live" / SUB.relative_to("/")
+        cache = web_root / "s"
+        safe = not exists(web_root) or (web_root.is_dir() and not web_root.is_symlink())
+        state_file = master / "state.json"
+        state = None
+        if state_file.exists():
+            try:
+                state = load_state(master)
+            except (Failure, KeyError, TypeError, ValueError):
+                # Allow an independently valid backup to repair a damaged deployment.
+                # Any such pre-repair snapshot must itself be restored through the renderer.
+                safe = False
+        if safe and exists(cache):
+            if cache.is_symlink() or not cache.is_dir() or (state is None and any(cache.iterdir())):
+                safe = False
+        if safe:
+            if state is not None:
+                atom(state_file, render.as_json(state))
+            if exists(cache):
+                already_published = [n for n, u in (state or {}).get("users", {}).items()
+                                     if n != INTERNAL and (cache / u["token"]).is_dir()]
+                public = subscriptions(state, already_published)
+                remove(cache)
+                build_subscription_tree(cache, public, *unit_identity("caddy"))
+            atom(bucket / "snapshot-format", str(SNAPSHOT_FORMAT))
+        atom(bucket / "units", render.as_json({n: active(n) for n in SERVICES}))
+        return bucket
+    except BaseException:
+        remove(bucket)
+        raise
+
+
+def saved_snapshots():
+    return sorted(p for p in HISTORY.iterdir() if STAMP.fullmatch(p.name) and p.is_dir())
+
+
+def commit_snapshot(bucket, services, rollback_users=True):
+    need(set(services) <= set(SERVICES), "快照服务与当前部署不兼容")
+    dest = HISTORY / stamp()
+    prior = load_pointer(".last")
+    atom(bucket / "plan", render.as_json({"services": sorted(services), "users": rollback_users,
+                                         "last": prior.name if prior else None}))
+    os.rename(bucket, dest)
+    sync_dir(HISTORY)
+    atom(HISTORY / ".pending", dest.name)
+    return dest
+
+
+def restore_snapshot(bucket):
+    require_compatible_snapshot(bucket)
+    master = bucket / "master"
+    plan = json.loads((bucket / "plan").read_text())
+    copy_master(master, ROOT, replace=True)
+    if plan["users"] and (master / ".applied-users").is_file():
+        replace_copy(master / ".applied-users", ROOT / "users.txt")
+    for path in (*MANAGED, SUB):
+        if not exists(path.parent):
+            if not exists(bucket / "live" / path.relative_to("/")):
+                continue
+            mkdir(path.parent, 0o755)
+            path.parent.chmod(0o755)
+        replace_copy(bucket / "live" / path.relative_to("/"), path)
+    set_services(plan["services"], json.loads((bucket / "units").read_text()))
+
+
+def compatible_snapshot(bucket):
+    marker = bucket / "snapshot-format"
+    return marker.is_file() and marker.read_text() == str(SNAPSHOT_FORMAT)
+
+
+def require_compatible_snapshot(bucket):
+    need(compatible_snapshot(bucket),
+         "此快照不能直接回滚。请运行 proxyctl restore " + str(bucket) + "，或 restore 私有备份压缩包以重新生成单节点手动订阅。")
+
+
+def load_pointer(name):
+    p = HISTORY / name
+    if not p.exists():
+        return None
+    ident = p.read_text().strip()
+    need(STAMP.fullmatch(ident) and (HISTORY / ident).is_dir(), "快照记录损坏")
+    return HISTORY / ident
+
+
+def complete():
+    (HISTORY / ".pending").unlink(missing_ok=True)
+    sync_dir(HISTORY)
+
+
+def prune():
+    protected = {load_pointer(".last"), load_pointer(".pending")}
+    for p in saved_snapshots()[:-20]:
+        if p not in protected:
+            remove(p)
+
+
+def randstr(n):
+    return "".join(secrets.choice(ALPHABET) for _ in range(n))
+
+
+def credentials(name):
+    fields = {"uuid": str(uuid.uuid4())}
+    if name != INTERNAL:
+        fields["token"] = secrets.token_hex(16)
+    return fields
+
+
+def valid_host(name):
+    return (isinstance(name, str) and 1 < len(name) <= 253 and "." in name
+            and all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", x)
+                    for x in name.split(".")))
+
+
+def deployment(s):
+    for k in ("domain", "sub_host", "reality_sni"):
+        need(valid_host(s[k]), "部署主机名格式错误 " + k)
+    host, _, port = s["reality_dest"].rpartition(":")
+    need(valid_host(host) and port == "443", "REALITY 目标须为主机名:443")
+    ipaddress.IPv4Address(s["vps_ip"])
+    need(type(s["reality_port"]) is int and 1 <= s["reality_port"] <= 65535, "Reality TCP 端口须为 1 至 65535 的整数")
+
+
+def load_state(source):
+    s = json.loads((source / "state.json").read_text())
+    if "reality_port" not in s:
+        # Prefer the destination firewall's explicit TCP port when importing a shared-port archive.
+        for root in dict.fromkeys((ROOT, source)):
+            path = root / "deployment.json"
+            if path.is_file():
+                settings = json.loads(path.read_text())
+                if "reality_port" in settings:
+                    s["reality_port"] = settings["reality_port"]
+                    break
+        s.setdefault("reality_port", s.get("direct_port", DEFAULT_REALITY_PORT))
+    for legacy in ("direct_port", "hy2_obfs", "hy2_sni", "hy2_pin"):
+        s.pop(legacy, None)
+    for user in s["users"].values():
+        user.pop("hy2_password", None)
+    check_state(s)
+    return s
+
+
+def check_state(s):
+    deployment(s)
+    need(KEY.fullmatch(s["reality_private"]) and KEY.fullmatch(s["reality_public"])
+         and re.fullmatch(r"[a-f0-9]{8}", s["short_id"])
+         and TOKEN.fullmatch(s["rules_token"]), "全局凭据格式无效")
+    taken = set()
+    identifiers = set()
+    for name, user in s["users"].items():
+        need(name == INTERNAL or USER.fullmatch(name), "用户标识无效")
+        ident = str(uuid.UUID(user["uuid"]))
+        need(ident == user["uuid"] and ident not in identifiers, "用户 UUID 无效或重复")
+        identifiers.add(ident)
+        if name != INTERNAL:
+            need(TOKEN.fullmatch(user["token"]) and user["token"] not in taken, "订阅 token 无效或重复")
+            taken.add(user["token"])
+
+
+def users_text(root):
+    path = root / "users.txt"
+    need(path.is_file() and not path.is_symlink(), "缺少 users.txt")
+    text = path.read_bytes()
+    names = []
+    for i, line in enumerate(text.decode("utf-8-sig").splitlines(), 1):
+        name = line.strip()
+        if not name or name.startswith("#"):
+            continue
+        need(USER.fullmatch(name) and name not in names, f"users.txt 第 {i} 行用户名无效或重复")
+        names.append(name)
+    return text, names
+
+
+def check_cert(cert, key, names):
+    need(cert.is_file() and key.is_file(), "缺少 Cloudflare Origin 证书或私钥")
+    public_cert = run(["openssl", "x509", "-in", cert, "-pubkey", "-noout"], "解析证书")
+    public_key = run(["openssl", "pkey", "-in", key, "-pubout", "-passin", "pass:"], "解析私钥")
+    need(public_cert == public_key, "证书和私钥不匹配")
+    run(["openssl", "x509", "-noout", "-checkend", "0", "-in", cert], "证书有效期检查")
+    for name in names:
+        certinfo = ssl._ssl._test_decode_cert(str(cert))
+        try:
+            ssl.match_hostname(certinfo, name)
+        except ssl.CertificateError:
+            raise Failure("证书未覆盖预期主机名") from None
+
+
+def init():
+    d = ROOT / "certs"
+    mkdir(d)
+    d.chmod(0o700)
+    for file in CERTS:
+        path = d / file
+        if exists(path):
+            need(path.is_file() and not path.is_symlink(), "证书主副本类型错误")
+            os.chown(path, 0, 0)
+            path.chmod(0o600)
+    if (ROOT / "state.json").exists():
+        load_state(ROOT)
+        print("已初始化。")
+        return
+    cfg = json.loads((ROOT / "deployment.json").read_text())
+    s = {k: cfg[k] for k in ("domain", "sub_host", "vps_ip", "reality_sni", "reality_dest")}
+    s["reality_port"] = cfg.get("reality_port", cfg.get("direct_port", DEFAULT_REALITY_PORT))
+    deployment(s)
+    xkey = run(["xray", "x25519"], "生成 REALITY 密钥").decode()
+    fields = {k.lower().replace(" ", ""): v.strip() for k, sep, v in
+              (line.partition(":") for line in xkey.splitlines()) if sep}
+    s.update(reality_private=fields["privatekey"], reality_public=next((fields[k] for k in
+             ("password(publickey)", "password", "publickey") if k in fields), ""),
+             short_id=secrets.token_hex(4), rules_token=secrets.token_hex(16),
+             users={INTERNAL: credentials(INTERNAL)})
+    check_state(s)
+    if not (ROOT / "users.txt").exists():
+        atom(ROOT / "users.txt", "# 每行一个用户代号\n")
+    atom(ROOT / "state.json", render.as_json(s))
+    print("初始化完成。")
+
+
+def candidate(source, stage, rotate=None, new_ip=None):
+    s = load_state(source)
+    user_bytes, names = users_text(source)
+    if new_ip is not None:
+        s["vps_ip"] = str(ipaddress.IPv4Address(new_ip))
+    old = s["users"]
+    if rotate is not None:
+        need(rotate in names and rotate in old, "指定用户未部署或已删除")
+    s["users"] = {name: old[name] if name in old and name != rotate else credentials(name)
+                  for name in [*names, INTERNAL]}
+    check_state(s)
+    certs = source / "certs"
+    for file in CERTS:
+        need(not (certs / file).is_symlink(), "证书主副本类型错误")
+    check_cert(certs / "origin.pem", certs / "origin.key", (s["sub_host"],))
+    ids = {unit: unit_identity(unit) for unit in SERVICES}
+    cuser, cgroup = ids["caddy"]
+    xconf = render.xray(s)
+    data = {
+        XRAY: (xconf.encode(), 0o640, 0, ids["xray"][1]),
+        CADDY: (render.caddy(s).encode(), 0o640, 0, cgroup),
+        CADDY.parent / "certs/origin.pem": ((certs / "origin.pem").read_bytes(), 0o600, cuser, cgroup),
+        CADDY.parent / "certs/origin.key": ((certs / "origin.key").read_bytes(), 0o600, cuser, cgroup),
+        ROOT / "state.json": (render.as_json(s).encode(), 0o600, 0, 0),
+        ROOT / ".applied-users": (user_bytes, 0o600, 0, 0),
+    }
+    with (stage / "config.json").open("w") as f:
+        f.write(xconf)
+    run(["xray", "run", "-test", "-config", stage / "config.json"], "Xray 候选配置检查")
+    if any(not same(path, *data[path]) for path in MANAGED if MANAGED[path] == "caddy"):
+        atom(stage / "Caddyfile", render.caddy(s, certs))
+        run(["caddy", "validate", "--config", stage / "Caddyfile", "--adapter", "caddyfile"], "Caddy 候选配置检查")
+    return s, data, subscriptions(s, names), (cuser, cgroup)
+
+
+def subscriptions(s, names):
+    public = {}
+    for name in names:
+        files = {}
+        for idx, flavor in enumerate(render.CLIENT_FILES[:2]):
+            body = render.client(s, name, stash=bool(idx))
+            sub = yaml.safe_load(body)
+            groups = [{"name": render.SELECT, "type": "select", "proxies": render.NODES}]
+            if flavor == "clash.yaml":
+                groups.append({"name": "GLOBAL", "type": "select", "proxies": render.NODES})
+            need([p["name"] for p in sub["proxies"]] == render.NODES
+                 and all(p["type"] == "vless" for p in sub["proxies"])
+                 and sub["proxy-groups"] == groups
+                 and sub["rules"], "客户端节点或手动选择策略无效")
+            files[flavor] = body.encode()
+        files[render.CLIENT_FILES[2]] = render.shadowrocket(s, name).encode()
+        public[s["users"][name]["token"]] = files
+    return public
+
+
+def directory_matches(path, mode, uid, gid):
+    if not path.is_dir() or path.is_symlink():
+        return False
+    st = path.stat()
+    return (stat.S_IMODE(st.st_mode), st.st_uid, st.st_gid) == (mode, uid, gid)
+
+
+def subscriptions_match(public, uid, gid):
+    root = SUB / "s"
+    if not directory_matches(root, 0o750, 0, gid) or {p.name for p in root.iterdir()} != public.keys():
+        return False
+    for token, files in public.items():
+        d = root / token
+        if not directory_matches(d, 0o755, 0, 0) or {p.name for p in d.iterdir()} != files.keys():
+            return False
+        if any(not same(d / file, body, 0o644, uid, gid) for file, body in files.items()):
+            return False
+    return True
+
+
+def build_subscription_tree(root, public, uid, gid):
+    root.mkdir()
+    for token, files in public.items():
+        dest = root / token
+        dest.mkdir()
+        dest.chmod(0o755)
+        for file, body in files.items():
+            atom(dest / file, body, 0o644, uid, gid)
+    os.chown(root, 0, gid)
+    root.chmod(0o750)
+
+
+def publish_subscriptions(public, uid, gid):
+    if not SUB.exists():
+        mkdir(SUB, 0o755)
+        SUB.chmod(0o755)
+    need(SUB.is_dir() and not SUB.is_symlink(), "订阅根目录类型错误")
+    with tempfile.TemporaryDirectory(dir=SUB, prefix=".proxy-") as td:
+        root = Path(td) / "s"
+        build_subscription_tree(root, public, uid, gid)
+        swap(root, SUB / "s")
+
+
+def write_live(data, changes):
+    for path in changes:
+        if not path.parent.exists():
+            mkdir(path.parent, 0o755)
+            path.parent.chmod(0o755)
+        atom(path, *data[path])
+
+
+def untar(archive, dest):
+    """Accept only ordinary files/directories below proxy/, never extraction directives."""
+    seen = set()
+    with tarfile.open(archive, "r:gz") as tar:
+        for m in tar:
+            path = PurePosixPath(m.name)
+            need(not path.is_absolute() and ".." not in path.parts and path.parts
+                 and path.parts[0] == "proxy" and path.parts[1:2] != ("backup",)
+                 and (m.isdir() or m.isreg()) and path not in seen, "备份含不安全或重复条目")
+            seen.add(path)
+            to = dest.joinpath(*path.parts[1:])
+            if m.isdir():
+                mkdir(to)
+                continue
+            need(to != dest, "备份根目录类型错误")
+            mkdir(to.parent)
+            with tar.extractfile(m) as inf, to.open("xb") as outf:
+                shutil.copyfileobj(inf, outf, 1024 * 1024)
+    need((dest / "state.json").is_file() and (dest / "users.txt").is_file(), "备份缺少必需的配置")
+
+
+def backup():
+    name = Path("/root") / ("proxy-backup-" + stamp() + ".tar.gz")
+    stream = name.open("xb")
+    try:
+        with stream, tarfile.open(fileobj=stream, mode="w:gz", dereference=True) as tar:
+            def regular(member):
+                if member.name == "proxy/backup" or member.name.startswith("proxy/backup/"):
+                    return None
+                rel = PurePosixPath(member.name).parts[1:]
+                need(not ROOT.joinpath(*rel).is_symlink() and (member.isdir() or member.isreg()), "主副本包含非常规文件")
+                return member
+            tar.add(ROOT, arcname="proxy", filter=regular)
+        print(name)
+    except BaseException:
+        name.unlink(missing_ok=True)
+        raise
+
+
+def recover(bucket):
+    restore_snapshot(bucket)
+    prior = json.loads((bucket / "plan").read_text()).get("last")
+    if prior:
+        atom(HISTORY / ".last", prior)
+    else:
+        (HISTORY / ".last").unlink(missing_ok=True)
+    complete()
+    remove(bucket)
+    prune()
+
+
+def changed_units(data, changes):
+    # Changing only Unix permissions requires no service restart.
+    return {MANAGED[path] for path in changes if path in MANAGED and
+            (not path.is_file() or path.is_symlink() or path.read_bytes() != data[path][0])}
+
+
+def apply(operation, arg, lockfd):
+    captured = snapshot()
+    pending = None
+    try:
+        with tempfile.TemporaryDirectory(dir=ROOT.parent, prefix=".proxyctl-") as td:
+            scratch = Path(td)
+            source = ROOT
+            restoring = operation == "restore"
+            if restoring:
+                source = scratch / "master"
+                source.mkdir()
+                archive = Path(arg)
+                if archive.is_dir():
+                    need(archive.parent == HISTORY and STAMP.fullmatch(archive.name) and not archive.is_symlink()
+                         and (archive / "master").is_dir() and not (archive / "master").is_symlink(),
+                         "仅可恢复本机备份目录中的完整快照或私有备份压缩包")
+                    copy_master(archive / "master", source)
+                    plan = json.loads((archive / "plan").read_text())
+                    if plan.get("users") and (source / ".applied-users").is_file():
+                        replace_copy(source / ".applied-users", source / "users.txt")
+                else:
+                    untar(archive, source)
+            s, data, public, caddy_id = candidate(source, scratch,
+                rotate=arg if operation == "rotate" else None, new_ip=arg if operation == "set-ip" else None)
+            changes = [p for p, info in data.items() if not same(p, *info)]
+            changed_subs = not subscriptions_match(public, *caddy_id)
+            if not changes and not changed_subs and not restoring:
+                print("配置已同步，无变更。")
+                return
+            services = changed_units(data, changes)
+            pending = commit_snapshot(captured, services)
+            if restoring:
+                # Keep the restored deployment settings aligned with the migrated state.
+                settings_file = source / "deployment.json"
+                if settings_file.is_file():
+                    restored_settings = json.loads(settings_file.read_text())
+                    if restored_settings.get("reality_port") != s["reality_port"] or "direct_port" in restored_settings:
+                        restored_settings["reality_port"] = s["reality_port"]
+                        restored_settings.pop("direct_port", None)
+                        atom(settings_file, render.as_json(restored_settings))
+                copy_master(source, ROOT, replace=True)
+                # copy_master can change the authoritative state independently of the old live comparison.
+                changes = [p for p, info in data.items() if not same(p, *info)]
+            write_live(data, changes)
+            if changed_subs:
+                publish_subscriptions(public, *caddy_id)
+            set_services(sorted(services))
+            if restoring:
+                run(["/opt/proxy/bin/update-rules", "--lock-fd", str(lockfd)], "还原规则数据",
+                    timeout=1800, pass_fds=(lockfd,))
+                # A restored backup may use a different shared rules token.
+                for item in (SUB / "r").iterdir():
+                    if TOKEN.fullmatch(item.name) and item.name != s["rules_token"]:
+                        remove(item)
+            atom(HISTORY / ".last", pending.name)
+            complete()
+            pending = None
+            prune()
+            print("配置已同步。重启服务：" + ("、".join(sorted(services)) or "无"))
+    except BaseException:
+        if pending is not None:
+            require_compatible_snapshot(pending)
+            try:
+                recover(pending)
+            except BaseException:
+                raise Failure("还原尚未完成，已保留事务快照；修复服务故障后重新运行 proxyctl rollback") from None
+        raise
+    finally:
+        if captured.exists():
+            remove(captured)
+
+
+def rollback():
+    last = load_pointer(".last")
+    need(last is not None, "没有可回滚的已提交变更")
+    require_compatible_snapshot(last)
+    undo = commit_snapshot(snapshot(), SERVICES, rollback_users=False)
+    try:
+        restore_snapshot(last)
+        atom(HISTORY / ".last", undo.name)
+        complete()
+    except BaseException:
+        recover(undo)
+        raise
+    prune()
+    print("已恢复前一份配置。")
+
+
+def links(name):
+    need(sys.stdout.isatty(), "请在 VPS 的交互式终端运行 links，避免订阅凭据进入日志")
+    s = load_state(ROOT)
+    if name is not None:
+        need(name != INTERNAL and name in s["users"], "用户不存在")
+    for user in sorted(s["users"] if name is None else [name]):
+        if user == INTERNAL:
+            continue
+        print(user)
+        for filename in render.CLIENT_FILES:
+            print(f"  https://{s['sub_host']}/s/{s['users'][user]['token']}/{filename}")
+
+
+def status():
+    for name in SERVICES:
+        try:
+            out = run([name, "version"], "读取版本").decode(errors="replace")
+            match = re.search(r"(?:^Version:\s*|^Xray\s+|^v)(v?\d+\.\d+\.\d+(?:-[\w.]+)?)", out, re.M | re.I)
+            version = match.group(1) if match else "未知版本"
+        except Failure:
+            version = "未安装"
+        print(name, "active" if active(name) else "inactive", version)
+    print(run(["ss", "-H", "-lntu"], "读取监听端口").decode().strip())
+    results = Path("/var/lib/proxy/selftest.json")
+    if results.exists():
+        st = json.loads(results.read_text())
+        print("最近自检", st.get("time", "未知"))
+        for name in ("reality",):
+            link = st.get("links", {}).get(name, {})
+            flag = link.get("ok")
+            print(name, "成功" if flag is True else "失败" if flag is False else "未知",
+                  link.get("http_status"), link.get("elapsed_ms"), "ms")
+    else:
+        print("暂无自检记录。")
+
+
+def open_lock(name):
+    fd = os.open("/run/lock/" + name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0:
+        os.close(fd)
+        raise Failure("锁文件属主或类型异常")
+    return os.fdopen(fd, "r+b")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="VPS 自用代理管理工具")
+    commands = parser.add_subparsers(dest="cmd", required=True)
+    for name in ("init", "apply", "rollback", "backup", "status"):
+        commands.add_parser(name)
+    for name in ("rotate", "restore", "set-ip"):
+        commands.add_parser(name).add_argument("arg")
+    commands.add_parser("links").add_argument("arg", nargs="?")
+    opts = parser.parse_args()
+    need(os.geteuid() == 0, "请以 root 运行")
+    os.umask(0o077)
+    os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    with open_lock("proxyctl.lock") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        mkdir(ROOT)
+        ROOT.chmod(0o700)
+        mkdir(HISTORY)
+        HISTORY.chmod(0o700)
+        with open_lock("proxy-rules.lock") as rules:
+            fcntl.flock(rules, fcntl.LOCK_EX)
+            pending = load_pointer(".pending")
+            if pending:
+                if compatible_snapshot(pending):
+                    recover(pending)
+                    print("已恢复上次中断的事务。")
+                    if opts.cmd == "rollback":
+                        return
+                elif opts.cmd != "restore":
+                    require_compatible_snapshot(pending)
+            if opts.cmd == "init":
+                init()
+            elif opts.cmd == "backup":
+                backup()
+            elif opts.cmd == "rollback":
+                rollback()
+            elif opts.cmd == "status":
+                status()
+            elif opts.cmd == "links":
+                links(opts.arg)
+            else:
+                apply(opts.cmd, getattr(opts, "arg", None), rules.fileno())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Failure as exc:
+        sys.exit(str(exc))
+    except (KeyboardInterrupt, EOFError):
+        sys.exit("操作已中断。")
+    except Exception as exc:
+        # Paths and parser diagnostics can contain credentials or subscription tokens.
+        sys.exit("操作失败（" + type(exc).__name__ + "）。请检查输入、安装状态、目录权限和可用空间。")

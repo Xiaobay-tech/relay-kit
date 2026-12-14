@@ -1,0 +1,13 @@
+{
+  "domain": "example.com",
+  "sub_host": "sub.example.com",
+  "vps_ip": "192.0.2.10",
+  "ssh_port": 22,
+  "reality_port": 24443,
+  "origin_port": 8443,
+  "reality_sni": "www.amazon.com",
+  "reality_dest": "www.amazon.com:443",
+  "title": "我的专线",
+  "node": "主用线路",
+  "users": ["alice", "bob"]
+}

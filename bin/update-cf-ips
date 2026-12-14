@@ -1,0 +1,86 @@
+#!/bin/bash
+set -Eeuo pipefail
+umask 077
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+[[ $EUID == 0 ]] || { echo '需要 root 权限。' >&2; exit 1; }
+config=/etc/nftables.conf
+candidate=$config
+if (( $# )); then
+    [[ $# == 2 && $1 == --config ]] || { echo '用法：update-cf-ips [--config <候选防火墙配置>]' >&2; exit 2; }
+    candidate=$2
+fi
+include=/etc/nftables.d/cloudflare.nft
+install -d -m 0755 /etc/nftables.d
+exec 9>/run/lock/proxy-cf-ips.lock
+flock -x 9
+tmp=$(mktemp -d /etc/nftables.d/.cf-update.XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+curl -4fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 12 --max-time 75 \
+    https://www.cloudflare.com/ips-v4 -o "$tmp/ips"
+python3 - "$tmp/ips" "$include" "$tmp" "$candidate" <<'PY'
+import ipaddress
+import sys
+from pathlib import Path
+
+source, include, tmp, config = map(Path, sys.argv[1:])
+lines = source.read_text(encoding="ascii").splitlines()
+if not 10 <= len(lines) <= 1000:
+    raise SystemExit("Cloudflare IPv4 列表长度异常，已保留原配置。")
+networks = []
+for line in lines:
+    net = ipaddress.ip_network(line, strict=True)
+    if not isinstance(net, ipaddress.IPv4Network) or not net.is_global or "/" not in line or net.prefixlen < 8:
+        raise SystemExit("Cloudflare IPv4 网段无效，已保留原配置。")
+    if any(net.overlaps(previous) for previous in networks):
+        raise SystemExit("Cloudflare IPv4 列表含重复或重叠网段。")
+    networks.append(net)
+new = tmp / "cloudflare.nft.new"
+new.write_text("table inet filter {\n  set cf_v4 {\n    type ipv4_addr; flags interval;\n"
+               "    elements = { " + ", ".join(map(str, networks)) + " }\n  }\n}\n")
+text = config.read_text()
+statement = f'include "{include}"'
+if text.count(statement) != 1:
+    raise SystemExit("防火墙必须包含唯一的 Cloudflare include。")
+(tmp / "check.nft").write_text(text.replace(statement, f'include "{new}"'))
+PY
+nft -c -f "$tmp/check.nft"
+save() {
+    local file=$1
+    [[ ! -e $file ]] || { install -d -m 0700 "$snapshot$(dirname "$file")"; cp -a -- "$file" "$snapshot$file"; }
+}
+replace() {
+    local src=$1 dst=$2 stage
+    stage=$(mktemp "${dst}.XXXXXXXX")
+    install -m 0644 "$src" "$stage"
+    mv -fT -- "$stage" "$dst"
+}
+changed_list=true
+changed_config=true
+cmp -s "$tmp/cloudflare.nft.new" "$include" && changed_list=false
+cmp -s "$candidate" "$config" && changed_config=false
+if $changed_list || $changed_config; then
+    install -d -m 0700 /etc/proxy /etc/proxy/backup
+    snapshot=$(mktemp -d "/etc/proxy/backup/$(date -u +%Y%m%dT%H%M%SZ)-firewall-XXXXXXXX")
+    if $changed_list; then save "$include"; fi
+    if $changed_config; then save "$config"; fi
+    # Disk and kernel return to their previous states if either promotion fails.
+    recover() {
+        local rc=$?
+        trap - ERR
+        set +e
+        for dst in "$include" "$config"; do
+            if [[ $dst == "$include" ]]; then $changed_list || continue; else $changed_config || continue; fi
+            if [[ -f $snapshot$dst ]]; then replace "$snapshot$dst" "$dst"; else rm -f -- "$dst"; fi
+        done
+        echo "防火墙更新失败，已恢复原文件。备份目录 $snapshot" >&2
+        exit "$rc"
+    }
+    trap recover ERR
+    if $changed_list; then replace "$tmp/cloudflare.nft.new" "$include"; fi
+    if $changed_config; then replace "$candidate" "$config"; fi
+fi
+# nft applies this file as one netlink transaction; a failed load changes no active rules.
+nft -f "$config"
+trap - ERR
+echo 'Cloudflare IPv4 列表已校验，防火墙规则已生效。'
