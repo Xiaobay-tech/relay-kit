@@ -1,0 +1,150 @@
+#!/usr/bin/python3 -I
+"""Read-only, offline comparison. Never print credentials, file paths or exception details."""
+import base64
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import sys
+from urllib.parse import quote
+import uuid
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+REF = ROOT / "reference"
+MASTER = Path("/etc/proxy")
+WEB = Path("/srv/sub")
+failed = []
+
+def check(label, operation):
+    try:
+        ok = operation()
+    except Exception:
+        ok = False
+    if not ok:
+        failed.append(label)
+        print("偏差或无法读取", label)
+    return ok
+
+def read(path):
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError
+    return path.read_text(encoding="utf8")
+
+def equal(a, b):
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+def expand(item, env):
+    if isinstance(item, dict):
+        return {k: expand(v, env) for k, v in item.items()}
+    if isinstance(item, list):
+        return [expand(v, env) for v in item]
+    if not isinstance(item, str):
+        return item
+    if item == "@reality_port@":
+        return env["reality_port"]
+    return re.sub(r"@([a-z0-9_]+)@", lambda m: str(env[m[1]]), item)
+
+def names(path):
+    entries = [s.strip() for s in read(path).removeprefix("\ufeff").splitlines()
+               if s.strip() and not s.strip().startswith("#")]
+    if len(entries) != len(set(entries)):
+        raise ValueError
+    return set(entries)
+
+def audit():
+    plan = runpy.run_path(str(ROOT / "plan.py"))["load"](sys.argv[1])
+    state = json.loads(read(MASTER / "state.json"))
+    who = set(plan["users"])
+    users = state["users"]
+    if not check("用户清单", lambda: set(users) == who | {"_selftest"} and
+                 who == names(MASTER / "users.txt") == names(MASTER / ".applied-users")):
+        return
+    check("部署参数", lambda: all(state[k] == plan[k] for k in
+          ("sub_host", "domain", "reality_sni", "reality_dest", "vps_ip", "reality_port")))
+    check("站点参数", lambda: json.loads(read("/opt/proxy/site.json")) ==
+          {k: plan[k] for k in ("origin_port", "ssh_port", "node", "title")})
+    ids = [u["uuid"] for u in users.values()]
+    check("UUID", lambda: len(set(ids)) == len(ids) and all(str(uuid.UUID(i)) == i for i in ids))
+    check("REALITY 凭据格式", lambda: all(re.fullmatch(r"[\w-]{43}", state[k], re.ASCII)
+          for k in ("reality_public", "reality_private")) and re.fullmatch("[0-9a-f]{8}", state["short_id"]))
+    tokens = [users[n]["token"] for n in sorted(who)]
+    all_tokens = tokens + [state["rules_token"]]
+    if not check("令牌格式及唯一性", lambda: len(set(all_tokens)) == len(all_tokens)
+                 and all(re.fullmatch("[0-9a-f]{32}", t) for t in all_tokens)):
+        return
+    env = dict(state, **plan)
+    env.update(node_encoded=quote(plan["node"], safe=""), title_encoded=quote(plan["title"], safe=""),
+               title64=base64.b64encode(plan["title"].encode()).decode())
+    expected = json.loads(read(REF / "xray.example.json"))
+    settings = expected["inbounds"][0]["settings"]
+    model = settings["clients"][0]
+    settings["clients"] = [expand(model, dict(env, user=n, uuid=users[n]["uuid"]))
+                           for n in sorted(who | {"_selftest"})]
+    check("Xray 入站、用户、路由及 DNS", lambda: equal(expand(expected, env),
+          json.loads(read("/usr/local/etc/xray/config.json"))))
+    for label, template, path in (("Caddy", "Caddyfile.example", "/etc/caddy/Caddyfile"),
+                                  ("nftables", "nftables.example.conf", "/etc/nftables.conf")):
+        check(label, lambda: expand(read(REF / template), env).strip() == read(path).strip())
+    for suffix in ("pem", "key"):
+        check("证书主副本 " + suffix, lambda: read(MASTER / "certs" / ("origin." + suffix)) ==
+              read(Path("/etc/caddy/certs") / ("origin." + suffix)))
+    root = WEB / "s"
+    check("订阅目录集合", lambda: not root.is_symlink() and {p.name for p in root.iterdir()} == set(tokens))
+    for index, n in enumerate(plan["users"], 1):
+        label = f"用户 #{index} "
+        path = root / users[n]["token"]
+        if not check(label + "文件集合", lambda: not path.is_symlink() and {p.name for p in path.iterdir()}
+                     == {"clash.yaml", "stash.yaml", "shadowrocket.txt"}):
+            continue
+        local = dict(env, uuid=users[n]["uuid"])
+        for client in ("clash", "stash"):
+            sample = expand(json.loads(read(REF / (client + ".example.yaml"))), local)
+            try:
+                actual = yaml.safe_load(read(path / (client + ".yaml")))
+                if not isinstance(actual, dict):
+                    raise ValueError
+            except Exception:
+                check(label + client + " YAML", lambda: False)
+                continue
+            for key in sample:
+                check(label + client + " " + key, lambda: equal(actual[key], sample[key]))
+            check(label + client + " 字段集合", lambda: set(actual) == set(sample))
+        check(label + "Shadowrocket", lambda: base64.b64decode(read(path / "shadowrocket.txt").strip(),
+              validate=True).decode() == expand(read(REF / "shadowrocket.example.txt").strip(), local))
+    directory = WEB / "r" / state["rules_token"]
+    for asset in ("geoip.dat", "geosite.dat", "country.mmdb", "GeoLite2-ASN.mmdb",
+                  "private-domain.mrs", "cn-domain.mrs", "noncn-domain.mrs", "private-ip.mrs", "cn-ip.mrs"):
+        file = directory / asset
+        check("规则资产 " + asset, lambda: file.is_file() and not file.is_symlink() and file.stat().st_size > 0)
+    for name in ("proxyctl", "proxy_render.py", "selftest", "update-rules", "update-cf-ips"):
+        check("已安装脚本 " + name, lambda: read(ROOT / "bin" / name) == read(Path("/opt/proxy/bin") / name))
+    for key, wanted in {"net.core.default_qdisc":"fq", "net.ipv4.tcp_congestion_control":"bbr",
+                        "net.ipv4.ip_forward":"0", "net.ipv6.conf.all.disable_ipv6":"1",
+                        "net.ipv6.conf.default.disable_ipv6":"1"}.items():
+        check(key, lambda: read(Path("/proc/sys") / key.replace(".", "/")).strip() == wanted)
+    for task, schedule in (("selftest", ["OnBootSec=5min", "OnUnitActiveSec=5min"]),
+                           ("update-rules", ["OnCalendar=*-*-* 20:00:00 UTC"]),
+                           ("update-cf-ips", ["OnCalendar=*-*-* 21:00:00 UTC"])):
+        if task != "selftest":
+            schedule.extend(["Persistent=true", "RandomizedDelaySec=30min"])
+        check(task + " 定时配置", lambda: set(schedule).issubset(
+              read("/etc/systemd/system/proxy-" + task + ".timer").splitlines()))
+
+if __name__ == "__main__":
+    if os.geteuid() or len(sys.argv) != 2:
+        sys.exit("用法：以 root 执行 bin/audit-config 私有计划路径")
+    try:
+        with open("/run/lock/proxyctl.lock", "rb") as lock, open("/run/lock/proxy-rules.lock", "rb") as rules:
+            for stream in (lock, rules):
+                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            audit()
+    except (Exception, SystemExit):
+        sys.exit("审计未完成。检查并发操作、计划格式、状态文件及参考目录。")
+    if failed:
+        sys.exit(f"共 {len(failed)} 项偏差，停止交付。")
+    print("本地配置符合基准。仍需独立确认服务和外网链路。")

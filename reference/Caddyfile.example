@@ -1,0 +1,36 @@
+{
+    auto_https off
+    persist_config off
+    servers {
+        protocols h1 h2
+    }
+    log {
+        level WARN
+        exclude http.log.error http.log.access
+    }
+}
+
+https://@sub_host@:@origin_port@ {
+    tls /etc/caddy/certs/origin.pem /etc/caddy/certs/origin.key
+    handle /healthz {
+        respond "ok" 200
+    }
+    @subscription path_regexp sub ^/s/[a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9]/(clash[.]yaml|stash[.]yaml|shadowrocket[.]txt)$
+    handle @subscription {
+        root * /srv/sub
+        header Cache-Control "no-store"
+        header profile-update-interval "24"
+        header Content-Disposition "attachment; filename*=UTF-8''@title_encoded@"
+        header profile-title "base64:@title64@"
+        file_server
+    }
+    @rule path_regexp rules ^/r/[a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9][a-f0-9]/[A-Za-z0-9][A-Za-z0-9_.-]*$
+    handle @rule {
+        root * /srv/sub
+        header Cache-Control "public, max-age=3600"
+        file_server
+    }
+    handle {
+        respond 404
+    }
+}

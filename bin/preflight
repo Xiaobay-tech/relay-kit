@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+[[ $# == 1 ]] || { echo '用法 bash bin/preflight /绝对路径/plan.json' >&2; exit 2; }
+repo=$(dirname "$(dirname "$(readlink -f -- "$0")")")
+exec bash "$repo/bootstrap.sh" --preflight "$1"

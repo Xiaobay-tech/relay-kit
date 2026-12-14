@@ -1,0 +1,1 @@
+vless://@uuid@@@vps_ip@:@reality_port@?encryption=none&flow=xtls-rprx-vision&security=reality&sni=@reality_sni@&fp=chrome&pbk=@reality_public@&sid=@short_id@&type=tcp#@node_encoded@

@@ -26,6 +26,13 @@ Cloudflare 只分发订阅与规则。节点地址就是公网 IPv4，对持有�
 | [管理员手册](docs/ADMIN.md) | 用户、更新、备份、迁移和排障 |
 | [用户手册](docs/USER_GUIDE.md) | 三种客户端如何导入 |
 
+## 从新机到交付
+
+1. 对照 [固定基准](docs/BASELINE.md) 和 [可选参数](docs/PARAMETERS.md) 填好私有计划。首次登录按 [SSH 手册](docs/SSH.md) 准备公钥。
+2. 按 [预检](docs/PRECHECK.md) 执行 `bash bin/preflight /etc/relay-install/plan.json`。完成 [Cloudflare 设置](docs/CLOUDFLARE.md) 和部署手册中的安装与发布。
+3. 中断时先查 [阶段恢复](docs/RECOVERY.md) 和 [排障](docs/TROUBLESHOOTING.md)。仅限记录匹配且尚未初始化的同一次安装可使用 `--resume`。
+4. 按 [验收手册](docs/ACCEPTANCE.md) 运行本地配置比较并单独核对服务和客户端。[参考模板](reference/) 使用占位符，禁止部署为实际配置。
+
 ## 适用边界
 
 使用 IPv4、systemd、可配置防火墙与 BBR 的专用虚拟机。安装会接管 nftables、关闭 IPv6 和 IP 转发、配置安全更新及定时任务。共享主机、Docker 宿主、已有业务、仅 IPv6 或只有密码登录的主机请勿直接安装。请先阅读部署手册中的变更清单。

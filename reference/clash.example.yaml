@@ -1,0 +1,232 @@
+{
+  "mode": "rule",
+  "log-level": "warning",
+  "ipv6": false,
+  "proxies": [
+    {
+      "name": "@node@",
+      "type": "vless",
+      "server": "@vps_ip@",
+      "port": "@reality_port@",
+      "uuid": "@uuid@",
+      "network": "tcp",
+      "udp": true,
+      "tls": true,
+      "flow": "xtls-rprx-vision",
+      "servername": "@reality_sni@",
+      "client-fingerprint": "chrome",
+      "reality-opts": {
+        "public-key": "@reality_public@",
+        "short-id": "@short_id@",
+        "support-x25519mlkem768": true
+      }
+    }
+  ],
+  "proxy-groups": [
+    {
+      "name": "🚀 代理",
+      "type": "select",
+      "proxies": [
+        "@node@"
+      ]
+    },
+    {
+      "name": "GLOBAL",
+      "type": "select",
+      "proxies": [
+        "@node@"
+      ]
+    }
+  ],
+  "dns": {
+    "nameserver": [
+      "https://1.1.1.1/dns-query#🚀 代理",
+      "https://8.8.8.8/dns-query#🚀 代理"
+    ],
+    "fake-ip-filter": [
+      "*.lan",
+      "+.local",
+      "+.msftconnecttest.com",
+      "+.msftncsi.com",
+      "time.*.com",
+      "ntp.*.com",
+      "+.push.apple.com"
+    ],
+    "nameserver-policy": {
+      "+.anthropic.com": [
+        "https://1.1.1.1/dns-query#🚀 代理",
+        "https://8.8.8.8/dns-query#🚀 代理"
+      ],
+      "+.claude.ai": [
+        "https://1.1.1.1/dns-query#🚀 代理",
+        "https://8.8.8.8/dns-query#🚀 代理"
+      ],
+      "+.claude.com": [
+        "https://1.1.1.1/dns-query#🚀 代理",
+        "https://8.8.8.8/dns-query#🚀 代理"
+      ],
+      "+.claudeusercontent.com": [
+        "https://1.1.1.1/dns-query#🚀 代理",
+        "https://8.8.8.8/dns-query#🚀 代理"
+      ],
+      "+.claudemcpcontent.com": [
+        "https://1.1.1.1/dns-query#🚀 代理",
+        "https://8.8.8.8/dns-query#🚀 代理"
+      ],
+      "+.clau.de": [
+        "https://1.1.1.1/dns-query#🚀 代理",
+        "https://8.8.8.8/dns-query#🚀 代理"
+      ],
+      "+.browserleaks.com": [
+        "https://1.1.1.1/dns-query#🚀 代理",
+        "https://8.8.8.8/dns-query#🚀 代理"
+      ],
+      "+.browserleaks.org": [
+        "https://1.1.1.1/dns-query#🚀 代理",
+        "https://8.8.8.8/dns-query#🚀 代理"
+      ],
+      "+.browserleaks.io": [
+        "https://1.1.1.1/dns-query#🚀 代理",
+        "https://8.8.8.8/dns-query#🚀 代理"
+      ],
+      "+.dnsleaktest.com": [
+        "https://1.1.1.1/dns-query#🚀 代理",
+        "https://8.8.8.8/dns-query#🚀 代理"
+      ],
+      "+.ipleak.net": [
+        "https://1.1.1.1/dns-query#🚀 代理",
+        "https://8.8.8.8/dns-query#🚀 代理"
+      ],
+      "+.ipify.org": [
+        "https://1.1.1.1/dns-query#🚀 代理",
+        "https://8.8.8.8/dns-query#🚀 代理"
+      ],
+      "+.dnscheck.tools": [
+        "https://1.1.1.1/dns-query#🚀 代理",
+        "https://8.8.8.8/dns-query#🚀 代理"
+      ],
+      "+.whoer.net": [
+        "https://1.1.1.1/dns-query#🚀 代理",
+        "https://8.8.8.8/dns-query#🚀 代理"
+      ],
+      "+.webrtc.github.io": [
+        "https://1.1.1.1/dns-query#🚀 代理",
+        "https://8.8.8.8/dns-query#🚀 代理"
+      ],
+      "+.test-ipv6.com": [
+        "https://1.1.1.1/dns-query#🚀 代理",
+        "https://8.8.8.8/dns-query#🚀 代理"
+      ],
+      "geosite:geolocation-!cn": [
+        "https://1.1.1.1/dns-query#🚀 代理",
+        "https://8.8.8.8/dns-query#🚀 代理"
+      ],
+      "geosite:private,cn": [
+        "https://223.5.5.5/dns-query#RULES",
+        "https://1.12.12.12/dns-query#RULES"
+      ]
+    },
+    "enable": true,
+    "ipv6": false,
+    "enhanced-mode": "fake-ip",
+    "fake-ip-range": "198.18.0.1/16",
+    "default-nameserver": [
+      "https://1.1.1.1/dns-query",
+      "https://8.8.8.8/dns-query"
+    ]
+  },
+  "rules": [
+    "DOMAIN-SUFFIX,anthropic.com,🚀 代理",
+    "DOMAIN-SUFFIX,claude.ai,🚀 代理",
+    "DOMAIN-SUFFIX,claude.com,🚀 代理",
+    "DOMAIN-SUFFIX,claudeusercontent.com,🚀 代理",
+    "DOMAIN-SUFFIX,claudemcpcontent.com,🚀 代理",
+    "DOMAIN-SUFFIX,clau.de,🚀 代理",
+    "DOMAIN-SUFFIX,browserleaks.com,🚀 代理",
+    "DOMAIN-SUFFIX,browserleaks.org,🚀 代理",
+    "DOMAIN-SUFFIX,browserleaks.io,🚀 代理",
+    "DOMAIN-SUFFIX,dnsleaktest.com,🚀 代理",
+    "DOMAIN-SUFFIX,ipleak.net,🚀 代理",
+    "DOMAIN-SUFFIX,ipify.org,🚀 代理",
+    "DOMAIN-SUFFIX,dnscheck.tools,🚀 代理",
+    "DOMAIN-SUFFIX,whoer.net,🚀 代理",
+    "DOMAIN-SUFFIX,webrtc.github.io,🚀 代理",
+    "DOMAIN-SUFFIX,test-ipv6.com,🚀 代理",
+    "IP-CIDR,1.1.1.1/32,🚀 代理,no-resolve",
+    "IP-CIDR,8.8.8.8/32,🚀 代理,no-resolve",
+    "GEOIP,private,DIRECT,no-resolve",
+    "DOMAIN-REGEX,(^|\\.)(stun|turn)s?[0-9]*\\.,🚀 代理",
+    "DST-PORT,3478,🚀 代理",
+    "DST-PORT,5349,🚀 代理",
+    "DST-PORT,19302,🚀 代理",
+    "DST-PORT,19303,🚀 代理",
+    "DST-PORT,19304,🚀 代理",
+    "DST-PORT,19305,🚀 代理",
+    "DST-PORT,19306,🚀 代理",
+    "DST-PORT,19307,🚀 代理",
+    "DST-PORT,19308,🚀 代理",
+    "DST-PORT,19309,🚀 代理",
+    "IP-CIDR,223.5.5.5/32,DIRECT,no-resolve",
+    "IP-CIDR,1.12.12.12/32,DIRECT,no-resolve",
+    "GEOSITE,private,DIRECT",
+    "GEOSITE,geolocation-!cn,🚀 代理",
+    "GEOSITE,cn,DIRECT",
+    "GEOIP,CN,DIRECT,no-resolve",
+    "MATCH,🚀 代理"
+  ],
+  "tun": {
+    "enable": true,
+    "stack": "mixed",
+    "auto-route": true,
+    "strict-route": true,
+    "auto-detect-interface": true,
+    "dns-hijack": [
+      "any:53",
+      "tcp://any:53"
+    ]
+  },
+  "mixed-port": 7890,
+  "allow-lan": false,
+  "unified-delay": true,
+  "tcp-concurrent": true,
+  "profile": {
+    "store-selected": true,
+    "store-fake-ip": true
+  },
+  "geodata-mode": false,
+  "geo-auto-update": true,
+  "geo-update-interval": 168,
+  "geox-url": {
+    "geoip": "https://@sub_host@/r/@rules_token@/geoip.dat",
+    "geosite": "https://@sub_host@/r/@rules_token@/geosite.dat",
+    "mmdb": "https://@sub_host@/r/@rules_token@/country.mmdb",
+    "asn": "https://@sub_host@/r/@rules_token@/GeoLite2-ASN.mmdb"
+  },
+  "sniffer": {
+    "enable": true,
+    "sniff": {
+      "HTTP": {
+        "ports": [
+          80,
+          "8080-8880"
+        ],
+        "override-destination": true
+      },
+      "TLS": {
+        "ports": [
+          443,
+          8443
+        ]
+      },
+      "QUIC": {
+        "ports": [
+          443,
+          8443
+        ]
+      }
+    },
+    "skip-domain": [
+      "+.push.apple.com"
+    ]
+  }
+}

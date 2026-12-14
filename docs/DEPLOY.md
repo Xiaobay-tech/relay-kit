@@ -2,6 +2,8 @@
 
 每个阶段达到完成条件后再继续。以下服务器命令都在 root 的 IPv4 SSH 会话中执行。保留原会话，另开窗口检查新连接。不要把模板中的示例地址用于实际网络操作。
 
+先读 [标准基准](BASELINE.md) 和 [参数分类](PARAMETERS.md)。仅有密码时先按 [SSH 初始化](SSH.md) 配置管理员公钥。
+
 ## 1. 先确认主机和回退路径
 
 在提供商控制台核对 IP、SSH 主机指纹、应急控制台与快照。使用已配好的 SSH 别名连接，例如在管理电脑执行 `ssh -4 -o PasswordAuthentication=no my-vps`。用第二个窗口确认可独立登录。新机应有 root 公钥、Debian 12、systemd、Python 3、iproute2、util-linux 和 OpenSSH Server。
@@ -58,7 +60,11 @@ openssl s_client -connect "$DEST" -servername "$SNI" -tls1_3 -alpn h2 -verify_ho
 
 证书校验应成功且协商到 h2。计划通过后记录三条 TCP 映射。云防火墙允许管理来源到 SSH、客户端到节点、[Cloudflare IPv4](https://www.cloudflare.com/ips-v4) 到回源。若云端也维护 IP 白名单，须独立更新。
 
+填完计划后按 [预检清单](PRECHECK.md) 在仓库根目录执行 `bash bin/preflight /etc/relay-install/plan.json`。排除冲突后才能开始安装。
+
 ## 3. 配置 Cloudflare
+
+按 [场景与权限分支](CLOUDFLARE.md) 确认设置范围和回退方法。
 
 1. 为 sub_host 建立指向 vps_ip 的 A 记录，打开代理。排除同名旧 A、AAAA 或冲突 CNAME。不要给节点流量加 CDN。
 2. 新建 [Origin Rule](https://developers.cloudflare.com/rules/origin-rules/features/)，匹配表达式示例为 `(http.host eq "sub.example.com")`，替换成真实 sub_host。Destination port 设置为 Rewrite to 计划的 origin_port。保持 Host 和 SNI。客户端仍访问标准 HTTPS 443。
@@ -69,14 +75,14 @@ openssl s_client -connect "$DEST" -servername "$SNI" -tls1_3 -alpn h2 -verify_ho
 
 ## 4. 安装和发布
 
-在原 SSH 会话执行一次。安装中断时看管理员手册，禁止盲目重跑。
+在原 SSH 会话执行一次。安装中断时按 [阶段恢复](RECOVERY.md) 判断能否续装，禁止盲目重跑。
 
 ```bash
 cd /opt/relay-kit
 bash bootstrap.sh --install-fresh /etc/relay-install/plan.json
 ```
 
-等待安装命令成功。另开新 SSH 会话再次确认登录，失败时保留原连接并通过控制台恢复。把证书和私钥安全上传到 /etc/relay-install/origin.pem 与 origin.key，权限 0600。下面每条命令成功后再继续，任何失败都先停止。
+防火墙加载后立即另开新 SSH 会话再次确认登录，等安装命令成功后再发布，失败时保留原连接并通过控制台恢复。把证书和私钥安全上传到 /etc/relay-install/origin.pem 与 origin.key，权限 0600。下面每条命令成功后再继续，任何失败都先停止。
 
 ```bash
 proxyctl init
@@ -90,7 +96,7 @@ init 创建服务器密钥及内部账号。apply 读取正式名单，检查证
 
 ## 5. 分层验收
 
-仅在授权范围内执行。下列是部署时的检查清单，不代表仓库已经实机测试。
+仅在授权范围内执行。先按 [验收手册](ACCEPTANCE.md) 在仓库根目录执行 `/usr/bin/python3 -I bin/audit-config /etc/relay-install/plan.json`。偏差按 [排障手册](TROUBLESHOOTING.md) 定位，文件数量仅供辅助。下列是部署时的检查清单，不代表仓库已经实机测试。
 
 | 层次 | 操作和成功条件 |
 | --- | --- |

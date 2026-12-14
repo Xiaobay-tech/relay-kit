@@ -23,29 +23,114 @@ source /etc/os-release
 [[ -s /root/.ssh/authorized_keys ]] && ssh-keygen -lf /root/.ssh/authorized_keys >/dev/null || die '请先配置并通过独立连接确认 root 密钥登录。'
 self=$(readlink -f -- "${BASH_SOURCE[0]}")
 [[ -f $self ]] || die '请先保存完整的 bootstrap.sh，再通过 bash 执行。'
-exec 8>/run/lock/proxy-bootstrap.lock
-flock -n 8 || die '另一个 bootstrap 正在运行。'
+repo=$(dirname "$self")
+[[ $# == 2 && $1 =~ ^--(preflight|install-fresh|resume)$ && $2 == /* ]] ||
+    die '用法 bash bootstrap.sh --preflight|--install-fresh|--resume /absolute/path/plan.json'
+mode=$1
+for tool in python3 ss flock sha256sum ssh-keygen tar; do
+    command -v "$tool" >/dev/null || die "缺少工具 $tool"
+done
+if [[ $mode != --preflight ]]; then
+    exec 8>/run/lock/proxy-bootstrap.lock
+    flock -n 8 || die '另一个 bootstrap 正在运行。'
+fi
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-repo=$(dirname "$self")
-[[ $# == 2 && $1 == --install-fresh ]] || die '用法 bash bootstrap.sh --install-fresh /absolute/path/plan.json'
-python3 "$repo/plan.py" "$2" "$tmp"
+python3 -I "$repo/plan.py" "$2" "$tmp"
 read -r SSH_PORT REALITY_PORT ORIGIN_PORT < "$tmp/ports"
+checkpoint=/var/lib/relay-kit-bootstrap
+progress=0
+fingerprint=$(
+    cd "$repo"
+    sha256sum /etc/machine-id bootstrap.sh plan.py bin/{preflight,audit-config} \
+        reference/{xray.example.json,Caddyfile.example,nftables.example.conf} \
+        reference/{clash.example.yaml,stash.example.yaml,shadowrocket.example.txt} \
+        bin/{proxyctl,proxy_render.py,selftest,update-rules,update-cf-ips} docs/{ADMIN,USER_GUIDE}.md
+    cd "$tmp"
+    sha256sum ports site.json deployment.json users.txt
+)
+identity=$(printf '%s' "$fingerprint" | sha256sum | cut -d' ' -f1)
+mark() {
+    printf '%s %s\n' "$identity" "$1" > "$checkpoint/next"
+    mv -fT "$checkpoint/next" "$checkpoint/current"
+    echo "基础安装已完成阶段 $1/7"
+}
+if [[ $mode == --resume ]]; then
+    [[ ! -L $checkpoint && $(stat -c '%u:%a' "$checkpoint") == 0:700 &&
+       -f $checkpoint/current && ! -L $checkpoint/current ]] || die '没有可信续装记录。'
+    read -r prior progress < "$checkpoint/current"
+    [[ $prior == "$identity" && $progress =~ ^[0-6]$ ]] || die '机器、安装源码或计划发生变化，或基础安装已结束。'
+    [[ ! -e /etc/proxy/state.json && ! -L /etc/proxy/state.json ]] || die '已初始化，请按发布流程处理。'
+    for path in /etc/proxy /opt/proxy /srv/sub /var/lib/proxy /etc/caddy /usr/local/etc/xray; do
+        [[ ! -L $path ]] || die "续装路径异常 $path"
+    done
+    for name in proxyctl selftest update-rules update-cf-ips; do
+        link=/usr/local/sbin/$name
+        if (( progress >= 1 )) || [[ -e $link || -L $link ]]; then
+            [[ $(readlink -- "$link") == /opt/proxy/bin/"$name" ]] || die '命令链接与本次安装不符。'
+        fi
+    done
+    if (( progress >= 1 )); then
+        for name in proxyctl proxy_render.py selftest update-rules update-cf-ips; do
+            cmp -s "$repo/bin/$name" "/opt/proxy/bin/$name" || die '安装脚本发生变化，停止续装。'
+        done
+    fi
+    if (( progress >= 3 )); then
+        cmp -s "$tmp/site.json" /opt/proxy/site.json &&
+        cmp -s "$tmp/deployment.json" /etc/proxy/deployment.json &&
+        cmp -s "$tmp/users.txt" /etc/proxy/users.txt || die '已写入的配置发生变化。'
+    fi
+    if (( progress >= 4 )); then
+        [[ -s /etc/nftables.d/cloudflare.nft ]] && grep -Fxq '# Managed by relay-kit' /etc/nftables.conf &&
+        systemctl is-active --quiet nftables && systemctl is-active --quiet fail2ban ||
+            die '防火墙或 Fail2ban 状态异常，先检查已完成阶段。'
+    fi
+    echo "从阶段 $((progress+1)) 继续"
+else
+    [[ ! -e $checkpoint && ! -L $checkpoint ]] || die '已有安装记录，请查阅 docs/RECOVERY.md。'
+fi
 read -r remote_ip remote_port local_ip old_port <<< "${SSH_CONNECTION:?请通过 SSH 部署}"
 [[ $old_port == "$SSH_PORT" && $remote_ip != *:* && $local_ip != *:* ]] || die '须从计划中的 SSH 端口通过 IPv4 登录'
 /usr/sbin/sshd -t
 effective=$(/usr/sbin/sshd -T -C "user=root,host=$remote_ip,addr=$remote_ip,laddr=$local_ip,lport=$SSH_PORT")
 grep -Fxq 'pubkeyauthentication yes' <<< "$effective" || die '请先启用公钥登录'
+if [[ $mode == --resume ]]; then
+    if (( progress < 4 )); then
+        [[ ! -e /usr/local/bin/xray && ! -e /usr/local/etc/xray ]] || die 'Xray 在计划安装阶段之前已存在。'
+    fi
+    if (( progress < 5 )); then
+        [[ ! -e /usr/bin/caddy && ! -e /etc/caddy ]] || die 'Caddy 在计划安装阶段之前已存在。'
+    fi
+else
 for path in /etc/proxy /opt/proxy /srv/sub /var/lib/proxy /etc/caddy /usr/local/etc/xray /usr/local/bin/xray /usr/bin/caddy /usr/local/sbin/{proxyctl,selftest,update-rules,update-cf-ips}; do
     [[ ! -e $path && ! -L $path ]] || die "仅支持新机，路径已存在 $path"
 done
+fi
 for port in "$REALITY_PORT" "$ORIGIN_PORT" 2019; do
     listeners=$(ss -H -ltn "sport = :$port")
     [[ -z $listeners ]] || die "TCP $port 已占用"
 done
 if command -v nft >/dev/null; then
     tables=$(nft list tables)
-    [[ -z $tables ]] || die '已有 nftables 表，请使用空白专用主机'
+    if [[ $mode != --resume || $progress -lt 1 ]]; then
+        [[ -z $tables ]] || die '已有 nftables 表，请使用空白专用主机'
+    elif [[ -n $tables ]]; then
+        while read -r table; do
+            case "$table" in
+                'table inet f2b-table') ;;
+                'table inet filter') [[ $progress -ge 3 ]] && grep -Fxq '# Managed by relay-kit' /etc/nftables.conf || die '检测到非本次安装防火墙' ;;
+                *) die '检测到未知防火墙表，停止续装' ;;
+            esac
+        done <<< "$tables"
+    fi
+fi
+if [[ $mode == --preflight ]]; then
+    echo '本机基础检查通过，仍需人工检查控制台、快照、上游网络和云端设置。'
+    exit 0
+fi
+if [[ $mode == --install-fresh ]]; then
+    mkdir -m 0700 "$checkpoint"
+    mark 0
 fi
 mkdir -p "$tmp/payload/bin" "$tmp/payload/docs"
 for name in proxyctl proxy_render.py selftest update-rules update-cf-ips; do
@@ -54,7 +139,7 @@ done
 cp -- "$repo/docs/"{ADMIN,USER_GUIDE}.md "$tmp/payload/docs/"
 install -d -m 0700 /etc/proxy /etc/proxy/backup /etc/proxy/certs /etc/proxy/templates /var/lib/proxy
 install -d -m 0755 /opt/proxy /opt/proxy/bin /opt/proxy/lib
-snapshot="/etc/proxy/backup/$(date -u +%Y%m%dT%H%M%SZ)-bootstrap-$$"
+snapshot=/etc/proxy/backup/relay-kit-initial
 save() {
     local path=$1
     if [[ -e $path || -L $path ]] && [[ ! -e $snapshot$path && ! -L $snapshot$path ]]; then
@@ -97,11 +182,12 @@ install_payload() {
         fi
     done
 }
-new_machine=false
-[[ -f /var/lib/proxy/base-debian12-provisioned ]] || new_machine=true
-if $new_machine; then
-    install -d -m 0700 "$snapshot"
-    tar -czf "$snapshot/etc-before-packages.tar.gz" --exclude=etc/proxy/backup -C / etc
+new_machine=true
+if (( progress < 1 )); then
+install -d -m 0700 "$snapshot"
+if [[ ! -f $snapshot/etc-before-packages.tar.gz ]]; then
+    tar -czf "$snapshot/etc-before-packages.tmp" --exclude=etc/proxy/backup -C / etc
+    mv "$snapshot/etc-before-packages.tmp" "$snapshot/etc-before-packages.tar.gz"
 fi
 install_payload
 
@@ -128,13 +214,17 @@ ConditionPathExists=/etc/nftables.d/cloudflare.nft
 ExecStop=
 UNIT
 systemctl daemon-reload
-if $new_machine; then
-    apt_cmd update
+mark 1
 fi
+if (( progress < 2 )); then
+apt_cmd update
 apt_cmd install --no-upgrade curl wget ca-certificates gnupg jq unzip openssl chrony nftables \
     fail2ban python3-systemd python3 python3-yaml unattended-upgrades uuid-runtime \
     debian-keyring debian-archive-keyring apt-transport-https iproute2 procps kmod
 
+mark 2
+fi
+if (( progress < 3 )); then
 put "$tmp/deployment.json" /etc/proxy/deployment.json 0600
 put "$tmp/users.txt" /etc/proxy/users.txt 0600
 put "$tmp/site.json" /opt/proxy/site.json 0600
@@ -188,6 +278,9 @@ NTP
 systemctl enable --now chrony.service apt-daily.timer apt-daily-upgrade.timer
 chronyc reload sources
 
+mark 3
+fi
+if (( progress < 4 )); then
 firewall_config() {
     local ports=$1
     cat <<NFT
@@ -236,10 +329,19 @@ for ((i=0; i<12; i++)); do if fail2ban-client status sshd >/dev/null 2>&1; then 
 fail2ban-client status sshd >/dev/null
 if ! nft list tables | grep -q 'f2b-table'; then systemctl restart fail2ban.service; fi
 
+mark 4
+fi
 version_xray() { [[ -x /usr/local/bin/xray ]] && /usr/local/bin/xray version | awk 'NR==1 {print "v"$2}'; }
 version_caddy() { dpkg-query -W -f='${db:Status-Status} ${Version}\n' caddy 2>/dev/null | awk '$1=="installed" {print $2}'; }
 xconfig=/usr/local/etc/xray/config.json
 cconfig=/etc/caddy/Caddyfile
+if (( progress >= 5 )); then
+    [[ $(version_xray || :) == "$XRAY_VERSION" ]] || die 'Xray 已完成阶段发生变化'
+fi
+if (( progress >= 6 )); then
+    [[ $(version_caddy || :) == "$CADDY_VERSION" ]] || die 'Caddy 已完成阶段发生变化'
+fi
+if (( progress < 5 )); then
 if [[ $(version_xray || :) != "$XRAY_VERSION" || ! -s /usr/local/share/xray/geoip.dat || ! -s /usr/local/share/xray/geosite.dat || ! -f /etc/systemd/system/xray.service ]]; then
     for path in /usr/local/bin/xray /usr/local/share/xray /usr/local/etc/xray /etc/systemd/system/xray{,@}.service /etc/systemd/system/xray@.service.d; do save "$path"; done
     if [[ -d $tmp/original-xray-dropins ]]; then
@@ -261,6 +363,9 @@ if [[ $(version_xray || :) != "$XRAY_VERSION" || ! -s /usr/local/share/xray/geoi
 fi
 [[ $(version_xray) == "$XRAY_VERSION" && -s /usr/local/share/xray/geoip.dat && -s /usr/local/share/xray/geosite.dat ]] || die 'Xray 版本或地理数据不完整。'
 
+mark 5
+fi
+if (( progress < 6 )); then
 if [[ $(version_caddy || :) != "$CADDY_VERSION" ]]; then
     save /etc/caddy
     had_cconfig=false; [[ -e $cconfig ]] && had_cconfig=true
@@ -281,6 +386,8 @@ APT
 fi
 [[ $(version_caddy) == "$CADDY_VERSION" ]] && /usr/bin/caddy version | awk -v v="v$CADDY_VERSION" 'NR==1 && $1==v {found=1} END{exit !found}' || die 'Caddy 实际版本不符。'
 apt-mark hold caddy >/dev/null
+mark 6
+fi
 systemctl daemon-reload
 for service in xray caddy; do
     user=$(systemctl show "$service" --value -p User)
@@ -322,4 +429,5 @@ systemctl enable --now proxy-selftest.timer proxy-update-rules.timer proxy-updat
 chronyc tracking
 if ! chronyc waitsync 12 0 0 5; then die 'chrony 尚未同步。请确认 NTP 可达后重新执行。'; fi
 if $new_machine; then date -u +%FT%TZ > /var/lib/proxy/base-debian12-provisioned; fi
+mark 7
 echo '基础安装完成。请保持 SSH 会话，第二个会话确认登录后按 docs/DEPLOY.md 继续。'
