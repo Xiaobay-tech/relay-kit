@@ -25,6 +25,16 @@
 !/docs/ACCEPTANCE.md
 !/docs/RECOVERY.md
 !/docs/TROUBLESHOOTING.md
+!/tests/
+!/tests/test_traffic.py
+!/bin/install-traffic
+!/bin/traffic.py
+!/bin/traffic-monitor
+!/bin/upgrade-xray-disconnect
+!/docs/TRAFFIC.md
+!/systemd/
+!/systemd/30-traffic-accounting.conf
+!/systemd/proxy-traffic.service
 !/bin/preflight
 !/bin/audit-config
 !/reference/

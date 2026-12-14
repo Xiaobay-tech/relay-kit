@@ -24,11 +24,12 @@ def as_json(data):
     return json.dumps(data, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
 
 
-def xray(s):
+def xray(s, allowed=None):
     def inbound(tag, listen, port, stream, vision=False):
         clients = [{"id": u["uuid"], "email": name + "@" + tag,
                     **({"flow": "xtls-rprx-vision"} if vision else {})}
-                   for name, u in sorted(s["users"].items())]
+                   for name, u in sorted(s["users"].items())
+                   if allowed is None or name in allowed or name == "_selftest"]
         return {"tag": "reality-in" if vision else "ws-in", "listen": listen, "port": port, "protocol": "vless",
                 "settings": {"decryption": "none", "clients": clients},
                 "streamSettings": stream,
@@ -39,7 +40,12 @@ def xray(s):
                "realitySettings": {"show": False, "target": s["reality_dest"], "xver": 0,
                                    "serverNames": [s["reality_sni"]],
                                    "privateKey": s["reality_private"], "shortIds": [s["short_id"]]}}
-    return as_json({"log": {"loglevel": "warning", "access": "none"},
+    accounting = {} if allowed is None else {
+        "api": {"tag": "quota-api", "listen": "127.0.0.1:61085",
+                "services": ["StatsService", "HandlerService"]},
+        "stats": {},
+        "policy": {"levels": {"0": {"statsUserUplink": True, "statsUserDownlink": True}}}}
+    return as_json({**accounting, "log": {"loglevel": "warning", "access": "none"},
                     "dns": {"servers": ["1.1.1.1", "8.8.8.8"], "queryStrategy": "UseIPv4"},
                     "inbounds": [inbound("reality", "0.0.0.0", s["reality_port"], reality, True)],
                     "outbounds": [{"tag": "direct", "protocol": "freedom",

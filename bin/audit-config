@@ -8,6 +8,9 @@ from pathlib import Path
 import re
 import runpy
 import sys
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone, timedelta
 from urllib.parse import quote
 import uuid
 
@@ -56,6 +59,32 @@ def names(path):
         raise ValueError
     return set(entries)
 
+def eligible(who):
+    # Independent, read-only calculation. Never run the live renderer or create rows.
+    root = Path("/var/lib/proxy")
+    db = root / "traffic.db"
+    if db.is_symlink() or not db.is_file() or db.stat().st_uid or db.stat().st_mode & 0o077:
+        raise ValueError
+    if read(root / "traffic.enabled").strip() != "1":
+        raise ValueError
+    month = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m")
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as con:
+        if con.execute("PRAGMA user_version").fetchone()[0] != 1:
+            raise ValueError
+        entries = {row[0]: row[1:] for row in con.execute("""
+            SELECT a.name,a.paused,a.quota,m.base,m.bonus,m.waived,m.up+m.down
+            FROM accounts a JOIN months m ON a.name=m.name WHERE m.period=?
+        """, (month,))}
+    allowed = set()
+    for name in who:
+        paused, quota, base, bonus, waived, used = entries[name]
+        if base != quota or paused not in (0, 1) or not 0 <= waived <= used or bonus < 0:
+            raise ValueError
+        if not paused and (quota is None or used - waived < quota + bonus):
+            allowed.add(name)
+    return allowed
+
+
 def audit():
     plan = runpy.run_path(str(ROOT / "plan.py"))["load"](sys.argv[1])
     state = json.loads(read(MASTER / "state.json"))
@@ -80,11 +109,19 @@ def audit():
     env = dict(state, **plan)
     env.update(node_encoded=quote(plan["node"], safe=""), title_encoded=quote(plan["title"], safe=""),
                title64=base64.b64encode(plan["title"].encode()).decode())
+    try:
+        permitted = eligible(who)
+    except (KeyError, OSError, ValueError, sqlite3.Error, TypeError):
+        check("流量管理标记、账本权限或本月用户数据", lambda: False)
+        return
+    for filename, dest in (("proxy-traffic.service", "/etc/systemd/system/"),
+                           ("30-traffic-accounting.conf", "/etc/systemd/system/xray.service.d/")):
+        check(filename, lambda: read(ROOT / "systemd" / filename) == read(Path(dest) / filename))
     expected = json.loads(read(REF / "xray.example.json"))
     settings = expected["inbounds"][0]["settings"]
     model = settings["clients"][0]
     settings["clients"] = [expand(model, dict(env, user=n, uuid=users[n]["uuid"]))
-                           for n in sorted(who | {"_selftest"})]
+                           for n in sorted(permitted | {"_selftest"})]
     check("Xray 入站、用户、路由及 DNS", lambda: equal(expand(expected, env),
           json.loads(read("/usr/local/etc/xray/config.json"))))
     for label, template, path in (("Caddy", "Caddyfile.example", "/etc/caddy/Caddyfile"),
@@ -121,7 +158,8 @@ def audit():
                   "private-domain.mrs", "cn-domain.mrs", "noncn-domain.mrs", "private-ip.mrs", "cn-ip.mrs"):
         file = directory / asset
         check("规则资产 " + asset, lambda: file.is_file() and not file.is_symlink() and file.stat().st_size > 0)
-    for name in ("proxyctl", "proxy_render.py", "selftest", "update-rules", "update-cf-ips"):
+    for name in ("proxyctl", "proxy_render.py", "selftest", "update-rules", "update-cf-ips",
+                 "traffic.py", "traffic-monitor", "upgrade-xray-disconnect"):
         check("已安装脚本 " + name, lambda: read(ROOT / "bin" / name) == read(Path("/opt/proxy/bin") / name))
     for key, wanted in {"net.core.default_qdisc":"fq", "net.ipv4.tcp_congestion_control":"bbr",
                         "net.ipv4.ip_forward":"0", "net.ipv6.conf.all.disable_ipv6":"1",

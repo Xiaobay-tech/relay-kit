@@ -193,6 +193,12 @@ def execute(s, previous, check_only, folder):
         else:
             result["restarts"][unit] = epoch
             save(result)  # Reserve cooldown before any side effect.
+            if unit == "xray" and Path("/var/lib/proxy/traffic.enabled").is_file():
+                try:
+                    import traffic
+                    traffic.sample()
+                except Exception:
+                    print("重启前流量采集失败，将优先恢复节点。", file=sys.stderr)
             try:
                 proc = subprocess.run(["/usr/bin/systemctl", "restart", unit],
                                       stdout=subprocess.DEVNULL, timeout=15, **QUIET)
@@ -217,7 +223,7 @@ def main():
     RESULT.parent.mkdir(parents=True, exist_ok=True)
     with (open("/run/lock/proxyctl.lock", "a") as manager_lock,
           open("/run/lock/proxy-selftest.lock", "a") as lock):
-        fcntl.flock(manager_lock, fcntl.LOCK_SH)
+        fcntl.flock(manager_lock, fcntl.LOCK_SH if args.check_only else fcntl.LOCK_EX)
         fcntl.flock(lock, fcntl.LOCK_EX)
         s = json.loads((ROOT / "state.json").read_text())
         previous = json.loads(RESULT.read_text()) if RESULT.exists() else {}

@@ -45,7 +45,8 @@ fingerprint=$(
     sha256sum /etc/machine-id bootstrap.sh plan.py bin/{preflight,audit-config} \
         reference/{xray.example.json,Caddyfile.example,nftables.example.conf} \
         reference/{clash.example.yaml,stash.example.yaml,shadowrocket.example.txt} \
-        bin/{proxyctl,proxy_render.py,selftest,update-rules,update-cf-ips} docs/{ADMIN,USER_GUIDE}.md
+        bin/{proxyctl,proxy_render.py,selftest,update-rules,update-cf-ips,traffic.py,traffic-monitor,upgrade-xray-disconnect} \
+        systemd/{proxy-traffic.service,30-traffic-accounting.conf} docs/{ADMIN,USER_GUIDE,TRAFFIC}.md
     cd "$tmp"
     sha256sum ports site.json deployment.json users.txt
 )
@@ -71,7 +72,7 @@ if [[ $mode == --resume ]]; then
         fi
     done
     if (( progress >= 1 )); then
-        for name in proxyctl proxy_render.py selftest update-rules update-cf-ips; do
+        for name in proxyctl proxy_render.py selftest update-rules update-cf-ips traffic.py traffic-monitor upgrade-xray-disconnect; do
             cmp -s "$repo/bin/$name" "/opt/proxy/bin/$name" || die '安装脚本发生变化，停止续装。'
         done
     fi
@@ -102,11 +103,11 @@ if [[ $mode == --resume ]]; then
         [[ ! -e /usr/bin/caddy && ! -e /etc/caddy ]] || die 'Caddy 在计划安装阶段之前已存在。'
     fi
 else
-for path in /etc/proxy /opt/proxy /srv/sub /var/lib/proxy /etc/caddy /usr/local/etc/xray /usr/local/bin/xray /usr/bin/caddy /usr/local/sbin/{proxyctl,selftest,update-rules,update-cf-ips}; do
+for path in /etc/systemd/system/proxy-traffic.service /etc/systemd/system/xray.service.d/30-traffic-accounting.conf /etc/proxy /opt/proxy /srv/sub /var/lib/proxy /etc/caddy /usr/local/etc/xray /usr/local/bin/xray /usr/bin/caddy /usr/local/sbin/{proxyctl,selftest,update-rules,update-cf-ips}; do
     [[ ! -e $path && ! -L $path ]] || die "仅支持新机，路径已存在 $path"
 done
 fi
-for port in "$REALITY_PORT" "$ORIGIN_PORT" 2019; do
+for port in "$REALITY_PORT" "$ORIGIN_PORT" 2019 61085; do
     listeners=$(ss -H -ltn "sport = :$port")
     [[ -z $listeners ]] || die "TCP $port 已占用"
 done
@@ -133,10 +134,10 @@ if [[ $mode == --install-fresh ]]; then
     mark 0
 fi
 mkdir -p "$tmp/payload/bin" "$tmp/payload/docs"
-for name in proxyctl proxy_render.py selftest update-rules update-cf-ips; do
+for name in proxyctl proxy_render.py selftest update-rules update-cf-ips traffic.py traffic-monitor upgrade-xray-disconnect; do
     cp -- "$repo/bin/$name" "$tmp/payload/bin/"
 done
-cp -- "$repo/docs/"{ADMIN,USER_GUIDE}.md "$tmp/payload/docs/"
+cp -- "$repo/docs/"{ADMIN,USER_GUIDE,TRAFFIC}.md "$tmp/payload/docs/"
 install -d -m 0700 /etc/proxy /etc/proxy/backup /etc/proxy/certs /etc/proxy/templates /var/lib/proxy
 install -d -m 0755 /opt/proxy /opt/proxy/bin /opt/proxy/lib
 snapshot=/etc/proxy/backup/relay-kit-initial
@@ -168,7 +169,7 @@ install_payload() {
             bin/*) dst=/opt/proxy/$rel; mode=0755;;
             lib/*) dst=/opt/proxy/$rel; mode=0644;;
             templates/*) dst=/etc/proxy/$rel; mode=0600;;
-            docs/ADMIN.md|docs/USER_GUIDE.md|docs/NOTES.md)
+            docs/ADMIN.md|docs/USER_GUIDE.md|docs/TRAFFIC.md|docs/NOTES.md)
                 dst=/etc/proxy/${rel#docs/}; mode=0600
                 if [[ $rel == docs/NOTES.md && -e $dst ]]; then continue; fi;;
             *) die "未知的部署文件：$rel";;
@@ -388,6 +389,8 @@ fi
 apt-mark hold caddy >/dev/null
 mark 6
 fi
+put "$repo/systemd/proxy-traffic.service" /etc/systemd/system/proxy-traffic.service 0644
+put "$repo/systemd/30-traffic-accounting.conf" /etc/systemd/system/xray.service.d/30-traffic-accounting.conf 0644
 systemctl daemon-reload
 for service in xray caddy; do
     user=$(systemctl show "$service" --value -p User)

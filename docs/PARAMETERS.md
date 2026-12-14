@@ -6,10 +6,12 @@
 | --- | --- | --- |
 | 必须核对 | vps_ip、ssh_port | 核对公网 IPv4 和当前 SSH 服务端口。模板地址仅用于说明 |
 | 必须询问 | domain、sub_host | 确认 Cloudflare 区域及其专用子域名，不能接管已有站点 |
-| 可选 | reality_port、origin_port | 默认 24443、8443，均为 TCP，避开 SSH、2019 和已占用端口。外部订阅固定 443 |
+| 可选 | reality_port、origin_port | 默认 24443、8443，均为 TCP，避开 SSH、2019、61085 和已占用端口。外部订阅固定 443 |
 | 可选 | reality_sni、reality_dest | 默认 www.amazon.com 与 www.amazon.com:443。改变任一项均须确认目标证书覆盖 SNI |
 | 可选 | title、node | 默认「我的专线」「主用线路」。用于订阅标题和设备上的节点名 |
 | 必须核对 | users | 填唯一代号数组。只有人数时按 user01、user02 依次生成。正式人数等于数组长度 |
+
+月额度不写入计划，首次启用后默认为不限量，使用 `proxyctl quota 用户代号 100G` 单独设置。见[流量手册](TRAFFIC.md)。
 
 完整格式约束以 [plan.py](../plan.py) 和部署手册第 2 节为准。仓库不接收私钥、密码或 Cloudflare 令牌。首次初始化与发布自动生成 X25519 密钥、8 位十六进制 Short ID、各自独立的 UUID 和 32 位十六进制令牌。规则使用独立共享令牌。迁移时用可信备份保留原身份。
 

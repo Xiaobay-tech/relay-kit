@@ -1,0 +1,68 @@
+#!/bin/bash
+# Manual maintenance only. Never invoked by systemd or proxyctl.
+set -euo pipefail
+umask 077
+[[ $EUID == 0 && $(uname -m) == x86_64 && ${1:-} == --build-and-activate ]] || {
+    echo "需要 root 和 --build-and-activate 参数，切换时会短暂重启 Xray。" >&2
+    exit 2
+}
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+rev=760df396ed580adedde39b63721a9506c79414a4
+exec 8>/run/lock/relay-xray-build.lock
+flock -n 8 || exit 1
+bin=/usr/local/bin/xray
+cfg=/usr/local/etc/xray/config.json
+[[ -f $bin && ! -L $bin && -f /var/lib/proxy/traffic.enabled ]]
+systemctl is-active --quiet proxy-traffic
+systemctl is-active --quiet xray
+tmp=$(mktemp -d /var/tmp/relay-build-XXXXXXXX)
+trap 'rm -rf -- "$tmp"' EXIT
+src=$tmp/xray-src.tgz
+curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o "$src" "https://codeload.github.com/XTLS/Xray-core/tar.gz/$rev"
+echo "e75d910d48e051f598f615f727d3779e3cdbc6393f26a64008d1550d21ca2d18  $src" | sha256sum --check -
+cd "$tmp"
+curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 -o toolchain.tgz https://go.dev/dl/go1.27.5.linux-amd64.tar.gz
+echo '174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  toolchain.tgz' | sha256sum --check -
+tar -xzf toolchain.tgz --no-same-owner
+tar -xzf "$src" --no-same-owner
+mkdir out
+chown nobody:nogroup out
+chmod 711 "$tmp"
+chmod -R a+rX go "Xray-core-$rev"
+cd "Xray-core-$rev"
+runuser -u nobody -- env -i HOME="$tmp/out" PATH="$tmp/go/bin:/usr/bin:/bin" \
+    GOTOOLCHAIN=local CGO_ENABLED=0 GOMAXPROCS=2 GOMEMLIMIT=1500MiB \
+    go build -mod=readonly -trimpath -buildvcs=false -ldflags "-s -w -X github.com/xtls/xray-core/core.build=$rev" \
+    -o "$tmp/out/xray" ./main
+cd /
+stage=$(mktemp /usr/local/bin/.xray-upgrade-XXXXXXXX)
+trap 'rm -rf -- "$tmp"; rm -f -- "$stage"' EXIT
+install -o root -g root -m 0755 "$tmp/out/xray" "$stage"
+"$stage" version | grep -F "$rev"
+exec 9>>/run/lock/proxyctl.lock
+flock -x 9
+[[ ! -e /etc/proxy/backup/.pending && -f /var/lib/proxy/traffic.enabled ]]
+systemctl is-active --quiet proxy-traffic
+systemctl is-active --quiet xray
+XRAY_LOCATION_ASSET=/usr/local/share/xray "$stage" run -test -config "$cfg"
+backup=$(mktemp -d /etc/proxy/backup/xray-before-disconnect-XXXXXXXX)
+cp -p "$bin" "$backup/xray"
+echo "原二进制备份 $backup/xray"
+cd /opt/proxy/bin
+python3 -B -c 'import traffic; traffic.sample()'
+restore() {
+    trap - ERR INT TERM
+    install -m 0755 "$backup/xray" "$stage"
+    mv -fT "$stage" "$bin"
+    systemctl restart xray
+    echo "切换失败，已还原旧版。" >&2
+    exit 1
+}
+trap restore ERR INT TERM
+mv -fT "$stage" "$bin"
+systemctl restart xray
+sleep 3
+systemctl is-active --quiet xray
+python3 -B -c 'import json,traffic; traffic.sample(); traffic.reconcile(json.load(open("/usr/local/etc/xray/config.json")))'
+trap - ERR INT TERM
+echo "已切换至上游提交 $rev，请按用户验证长连接断开。"

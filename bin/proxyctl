@@ -17,6 +17,7 @@ import ssl
 import stat
 import string
 import subprocess
+import syslog
 import sys
 import tarfile
 import tempfile
@@ -25,6 +26,7 @@ import uuid
 
 import yaml
 import proxy_render as render
+import traffic
 
 
 ROOT = Path("/etc/proxy")
@@ -35,7 +37,7 @@ XRAY = Path("/usr/local/etc/xray/config.json")
 SERVICES = ("xray", "caddy")
 MANAGED = {XRAY: "xray", CADDY: "caddy",
            CADDY.parent / "certs/origin.pem": "caddy", CADDY.parent / "certs/origin.key": "caddy"}
-USER = re.compile(r"[a-z][a-z0-9_-]*")
+USER = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 TOKEN = re.compile(r"[0-9a-f]{32}")
 KEY = re.compile(r"[A-Za-z0-9_-]{43}")
 STAMP = re.compile(r"\d{8}T\d{12}Z-[0-9a-f]{8}")
@@ -261,7 +263,12 @@ def restore_snapshot(bucket):
             mkdir(path.parent, 0o755)
             path.parent.chmod(0o755)
         replace_copy(bucket / "live" / path.relative_to("/"), path)
-    set_services(plan["services"], json.loads((bucket / "units").read_text()))
+    services = set(plan["services"])
+    if traffic.enabled() and (ROOT / "state.json").is_file() and not (bucket / "activating").exists():
+        state = load_state(ROOT)
+        atom(XRAY, render.xray(state, traffic.allowed(state)), 0o640, 0, unit_identity("xray")[1])
+        services.add("xray")
+    set_services(services, json.loads((bucket / "units").read_text()))
 
 
 def compatible_snapshot(bucket):
@@ -435,7 +442,7 @@ def candidate(source, stage, rotate=None, new_ip=None):
     check_cert(certs / "origin.pem", certs / "origin.key", (s["sub_host"],))
     ids = {unit: unit_identity(unit) for unit in SERVICES}
     cuser, cgroup = ids["caddy"]
-    xconf = render.xray(s)
+    xconf = render.xray(s, traffic.allowed(s))
     data = {
         XRAY: (xconf.encode(), 0o640, 0, ids["xray"][1]),
         CADDY: (render.caddy(s).encode(), 0o640, 0, cgroup),
@@ -557,6 +564,11 @@ def backup():
                 need(not ROOT.joinpath(*rel).is_symlink() and (member.isdir() or member.isreg()), "主副本包含非常规文件")
                 return member
             tar.add(ROOT, arcname="proxy", filter=regular)
+            if traffic.enabled():
+                with tempfile.TemporaryDirectory(dir="/var/lib/proxy") as td:
+                    copy = Path(td) / "traffic.db"
+                    traffic.export(copy)
+                    tar.add(copy, arcname="proxy/.traffic-backup.db")
         print(name)
     except BaseException:
         name.unlink(missing_ok=True)
@@ -581,7 +593,7 @@ def changed_units(data, changes):
             (not path.is_file() or path.is_symlink() or path.read_bytes() != data[path][0])}
 
 
-def apply(operation, arg, lockfd):
+def apply(operation, arg, lockfd, roster=None):
     captured = snapshot()
     pending = None
     try:
@@ -589,6 +601,11 @@ def apply(operation, arg, lockfd):
             scratch = Path(td)
             source = ROOT
             restoring = operation == "restore"
+            if roster is not None:
+                source = scratch / "roster"
+                source.mkdir()
+                copy_master(ROOT, source)
+                atom(source / "users.txt", roster)
             if restoring:
                 source = scratch / "master"
                 source.mkdir()
@@ -603,14 +620,34 @@ def apply(operation, arg, lockfd):
                         replace_copy(source / ".applied-users", source / "users.txt")
                 else:
                     untar(archive, source)
+                ledger = source / ".traffic-backup.db"
+                if ledger.exists():
+                    if traffic.enabled():
+                        print("保留本机实时账本，不覆盖已用流量。")
+                    else:
+                        traffic.import_new(ledger)
+                    ledger.unlink()
             s, data, public, caddy_id = candidate(source, scratch,
                 rotate=arg if operation == "rotate" else None, new_ip=arg if operation == "set-ip" else None)
+            if roster is not None:
+                data[ROOT / "users.txt"] = (roster, 0o600, 0, 0)
             changes = [p for p, info in data.items() if not same(p, *info)]
             changed_subs = not subscriptions_match(public, *caddy_id)
-            if not changes and not changed_subs and not restoring:
+            if not changes and not changed_subs and not restoring and operation != "traffic-init":
                 print("配置已同步，无变更。")
                 return
             services = changed_units(data, changes)
+            dynamic = roster is not None and "xray" in services
+            if dynamic:
+                previous = json.loads(XRAY.read_text())
+                target = json.loads(data[XRAY][0])
+                previous["inbounds"][0]["settings"]["clients"] = target["inbounds"][0]["settings"]["clients"]
+                dynamic = previous == target
+                if dynamic:
+                    services.remove("xray")
+            if operation == "traffic-init":
+                services.add("xray")
+                atom(captured / "activating", "1")
             pending = commit_snapshot(captured, services)
             if restoring:
                 # Keep the restored deployment settings aligned with the migrated state.
@@ -627,7 +664,14 @@ def apply(operation, arg, lockfd):
             write_live(data, changes)
             if changed_subs:
                 publish_subscriptions(public, *caddy_id)
+            if dynamic:
+                traffic.reconcile(target)
             set_services(sorted(services))
+            if operation == "traffic-init":
+                traffic.sample()
+                traffic.reconcile(json.loads(data[XRAY][0]))
+                # Committed snapshots must always re-render using the current ledger.
+                (pending / "activating").unlink()
             if restoring:
                 run(["/opt/proxy/bin/update-rules", "--lock-fd", str(lockfd)], "还原规则数据",
                     timeout=1800, pass_fds=(lockfd,))
@@ -683,6 +727,10 @@ def links(name):
 
 
 def status():
+    if traffic.enabled():
+        monitor_status()
+    else:
+        print("流量管理未启用")
     for name in SERVICES:
         try:
             out = run([name, "version"], "读取版本").decode(errors="replace")
@@ -714,9 +762,170 @@ def open_lock(name):
     return os.fdopen(fd, "r+b")
 
 
+HEALTH = Path("/run/lock/proxy-traffic/health.json")
+
+
+def health_read():
+    try:
+        info = HEALTH.parent.lstat()
+        need(info.st_uid == 0 and stat.S_ISDIR(info.st_mode) and
+             stat.S_IMODE(info.st_mode) == 0o700, "监控状态目录权限异常")
+        return json.loads(HEALTH.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def monitor_status():
+    h = health_read()
+    last = h.get("last", 0)
+    ok = active("proxy-traffic") and 0 <= time.time() - last < 30 and not h.get("failures")
+    stamp = dt.datetime.fromtimestamp(last, traffic.ZONE).isoformat() if last else "暂无"
+    print("流量监控", "正常" if ok else "异常或数据过期", "最近采集及同步成功", stamp,
+          "连续失败", h.get("failures", 0), "保护状态", h.get("guard", "未知"))
+
+
+def health_write(data):
+    HEALTH.parent.mkdir(mode=0o700, exist_ok=True)
+    st = HEALTH.parent.lstat()
+    need(stat.S_ISDIR(st.st_mode) and st.st_uid == 0 and stat.S_IMODE(st.st_mode) == 0o700,
+         "监控状态目录不安全")
+    atom(HEALTH, json.dumps(data))
+
+
+def guard_limited():
+    # If the ledger is unreadable there is no safe way to infer unlimited access.
+    # Keep an independent copy of the last confirmed unrestricted roster in RAM.
+    state = load_state(ROOT)
+    try:
+        safe = traffic.unlimited()
+    except Exception:
+        safe = set(health_read().get("unlimited", []))
+    target = json.loads(render.xray(state, safe))
+    # Revoke only. Never grant access from a stale snapshot. Try both paths even
+    # when the disk is full or Xray's API is down.
+    kept = {u["email"] for u in target["inbounds"][0]["settings"]["clients"]}
+    try:
+        disk = json.loads(XRAY.read_text())
+        settings = disk["inbounds"][0]["settings"]
+        subset = [u for u in settings["clients"] if u["email"] in kept]
+        if subset != settings["clients"]:
+            settings["clients"] = subset
+            atom(XRAY, render.as_json(disk), 0o640, 0, unit_identity("xray")[1])
+    finally:
+        remove_now = traffic.live() - kept
+        if remove_now:
+            traffic.api("rmu", traffic.TAG, *sorted(remove_now))
+            need(not traffic.live() - kept, "部分账号仍未停用")
+
+
+def monitored_sync(opts):
+    h = health_read()
+    try:
+        need(not load_pointer(".pending"), "存在未完成的配置事务，请先处理")
+        accounting(opts, None)
+        new = {"last": int(time.time()), "failures": 0, "guard": "未触发",
+               "unlimited": sorted(traffic.unlimited())}
+        health_write(new)
+    except Exception:
+        count = h["failures"] = h.get("failures", 0) + 1
+        if count >= 3:
+            try:
+                need(not load_pointer(".pending"), "配置事务未完成")
+                guard_limited()
+                h["guard"] = "已暂停限额账号"
+            except Exception:
+                h["guard"] = "未确认停用，需立即排查"
+            if count == 3 or count % 60 == 0:
+                msg = f"流量同步连续失败 {count} 次，{h['guard']}。请检查 proxyctl status"
+                syslog.syslog(syslog.LOG_CRIT, msg)
+                print(msg, file=sys.stderr)
+        health_write(h)
+        raise
+    if h.get("failures", 0) >= 3:
+        syslog.syslog(syslog.LOG_NOTICE, "流量监控已恢复，用户权限已按余额同步")
+
+
+def sync_access(state):
+    # Update only membership. Never publish unrelated configuration changes here.
+    config = json.loads(XRAY.read_text())
+    permitted = traffic.allowed(state)
+    target = json.loads(render.xray(state, permitted))
+    clients = config["inbounds"][0]["settings"]
+    expected = target["inbounds"][0]["settings"]["clients"]
+    changed = clients["clients"] != expected
+    clients["clients"] = expected
+    need(config == target, "Xray 配置有其他差异，请先核对配置")
+    if changed:
+        atom(XRAY, render.as_json(target), 0o640, 0, unit_identity("xray")[1])
+    traffic.reconcile(target)
+
+
+def accounting(opts, lockfd):
+    state = load_state(ROOT)
+    names = set(state["users"]) - {INTERNAL}
+    cmd = opts.cmd
+    if cmd == "traffic-init":
+        need(names and XRAY.is_file() and names == set(users_text(ROOT)[1]),
+             "请先按部署手册完成首次 apply，确认用户清单已发布")
+        if traffic.enabled() and "api" in json.loads(XRAY.read_text()) and active("xray"):
+            traffic.sample()
+            sync_access(state)
+        else:
+            first = not traffic.enabled()
+            traffic.initialize(names)
+            try:
+                apply(cmd, None, lockfd)
+            except BaseException:
+                if first and not load_pointer(".pending") and "api" not in json.loads(XRAY.read_text()):
+                    # Keep the ledger and marker paired so traffic-init can retry.
+                    print("初始化未完成，账本已保留，请排查后重新执行 traffic-init。", file=sys.stderr)
+                raise
+        print("流量账本已就绪。请确认 proxy-traffic.service 已启用。")
+        return
+    need(traffic.enabled(), "尚未启用月度流量管理，请先按管理员说明激活。")
+    name = getattr(opts, "user", None)
+    if name is not None:
+        need(USER.fullmatch(name) and len(name) <= 32, "用户代号无效")
+        if cmd == "add":
+            need(name not in names, "用户已存在")
+        else:
+            need(name in names or cmd == "history", "该用户未部署")
+    if cmd in traffic.READ:
+        monitor_status()
+        traffic.report(cmd, [name] if name else names)
+        return
+    amount = traffic.amount(opts.amount, cmd != "topup") if hasattr(opts, "amount") else None
+    traffic.sample()
+    if cmd in ("add", "del"):
+        raw, roster = users_text(ROOT)
+        need(set(roster) == names, "users.txt 有未发布修改，请先处理")
+        if cmd == "add":
+            updated = raw + (b"\n" if raw and not raw.endswith(b"\n") else b"") + name.encode() + b"\n"
+            traffic.change(cmd, name, amount)
+        else:
+            updated = "".join(line for line in raw.decode("utf-8-sig").splitlines(True)
+                              if line.strip() != name).encode()
+        try:
+            apply(cmd, None, lockfd, updated)
+        except BaseException:
+            if cmd == "add" and not load_pointer(".pending") and name not in load_state(ROOT)["users"]:
+                traffic.undo_add(name)
+            raise
+        if cmd == "del":
+            traffic.change(cmd, name)
+        return
+    if cmd in traffic.EDIT:
+        traffic.change(cmd, name, amount)
+        print("账本已提交。若同步报错，请勿重复充值，监控将重试。", flush=True)
+    sync_access(state)
+    if cmd in traffic.EDIT:
+        traffic.report("info", [name])
+
+
 def main():
     parser = argparse.ArgumentParser(description="VPS 自用代理管理工具")
     commands = parser.add_subparsers(dest="cmd", required=True)
+    traffic.arguments(commands)
     for name in ("init", "apply", "rollback", "backup", "status"):
         commands.add_parser(name)
     for name in ("rotate", "restore", "set-ip"):
@@ -728,6 +937,10 @@ def main():
     os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
     with open_lock("proxyctl.lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if opts.cmd == "traffic-sync":
+            return monitored_sync(opts)
+        if opts.cmd == "status":
+            return status()
         mkdir(ROOT)
         ROOT.chmod(0o700)
         mkdir(HISTORY)
@@ -743,14 +956,20 @@ def main():
                         return
                 elif opts.cmd != "restore":
                     require_compatible_snapshot(pending)
+            if opts.cmd in (*traffic.READ, *traffic.EDIT, "add", "del", "traffic-init"):
+                return accounting(opts, rules.fileno())
+            if traffic.enabled() and opts.cmd in ("apply", "rotate", "set-ip", "backup", "restore", "rollback"):
+                if active("xray") and "api" in json.loads(XRAY.read_text()):
+                    try:
+                        traffic.sample()
+                    except Exception:
+                        print("警告：无法收尾采集，最近一个采样间隔可能丢失。", file=sys.stderr)
             if opts.cmd == "init":
                 init()
             elif opts.cmd == "backup":
                 backup()
             elif opts.cmd == "rollback":
                 rollback()
-            elif opts.cmd == "status":
-                status()
             elif opts.cmd == "links":
                 links(opts.arg)
             else:
@@ -760,7 +979,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except Failure as exc:
+    except (Failure, traffic.Error) as exc:
         sys.exit(str(exc))
     except (KeyboardInterrupt, EOFError):
         sys.exit("操作已中断。")

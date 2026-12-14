@@ -1,4 +1,15 @@
 {
+  "api": {
+    "tag": "quota-api",
+    "listen": "127.0.0.1:61085",
+    "services": ["StatsService", "HandlerService"]
+  },
+  "stats": {},
+  "policy": {
+    "levels": {
+      "0": {"statsUserUplink": true, "statsUserDownlink": true}
+    }
+  },
   "log": {
     "loglevel": "warning",
     "access": "none"

@@ -1,0 +1,15 @@
+#!/usr/bin/python3 -I
+"""A single writer, serialized with proxyctl and selftest by proxyctl.lock."""
+import subprocess
+import time
+import sys
+
+while True:
+    start = time.monotonic()
+    try:
+        result = subprocess.run(["/opt/proxy/bin/proxyctl", "traffic-sync"], timeout=60)
+        if result.returncode:
+            print("采集或用户同步失败，下轮重试。", file=sys.stderr)
+    except (OSError, subprocess.TimeoutExpired):
+        print("流量任务未完成，下轮重试。", file=sys.stderr)
+    time.sleep(max(1, 5 - (time.monotonic() - start)))

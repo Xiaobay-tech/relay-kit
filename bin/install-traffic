@@ -1,0 +1,44 @@
+#!/bin/bash
+# Upgrade only the unmodified public release 0b50137. Leave activation to the operator.
+set -euo pipefail
+umask 077
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+die() { echo "$*" >&2; exit 1; }
+[[ $EUID == 0 && $# == 1 && $1 == --upgrade ]] || die '用法：root 执行 bash bin/install-traffic --upgrade'
+repo=$(dirname "$(dirname "$(readlink -f -- "$0")")")
+dest=/opt/proxy/bin
+units=/etc/systemd/system
+exec 9>>/run/lock/proxyctl.lock
+flock -n 9 || die '管理任务正在进行'
+[[ -s /opt/proxy/site.json && -s /etc/proxy/state.json && ! -e /etc/proxy/backup/.pending ]] ||
+    die '部署不完整或存在待恢复事务'
+cmp -s /etc/proxy/users.txt /etc/proxy/.applied-users || die '请先处理未发布的名单'
+listeners=$(ss -H -ltn 'sport = :61085')
+[[ -z $listeners ]] || die '61085 已占用'
+for path in "$units/proxy-traffic.service" "$units/xray.service.d/30-traffic-accounting.conf" \
+    /var/lib/proxy/traffic.{enabled,db} "$dest"/{traffic.py,traffic-monitor,upgrade-xray-disconnect} /etc/proxy/TRAFFIC.md; do
+    [[ ! -e $path && ! -L $path ]] || die "已有文件：$path"
+done
+cd "$dest"
+sha256sum --check --strict <<'SUM'
+2542ec14b380162e8ab4fbd01899c21385b779163be984b9a4e53d849b7d87b2  proxy_render.py
+6a05cf99f3d16aea66b3dd90f8543fd256cef4f549a2f705f340881565ee0250  proxyctl
+6a2b7f074192792b630a1fa4b86ba553a12e5a7f9747a629057558fa79455859  selftest
+560df960c77c1d05da648dee69e931a6ef36e0bfd77a6eacad5795129f4bcc19  update-rules
+73034654f38b8c2e7bed6e8d358ce6efc31668cde37a87450db11a773a970e49  update-cf-ips
+SUM
+names=(traffic.py traffic-monitor upgrade-xray-disconnect proxy_render.py selftest proxyctl)
+staging=$(mktemp -d "$dest/.install-XXXXXXXX")
+trap 'rm -rf -- "$staging"' EXIT
+for f in "${names[@]}"; do
+    install -m 0755 "$repo/bin/$f" "$staging/$f"
+done
+backup=$(mktemp -d /etc/proxy/backup/before-traffic-XXXXXXXX)
+echo "原文件保存在 $backup"
+cp -p proxyctl proxy_render.py selftest /etc/proxy/{ADMIN,USER_GUIDE}.md "$backup/"
+install -m 0644 "$repo/systemd/proxy-traffic.service" "$units/"
+install -m 0644 "$repo/systemd/30-traffic-accounting.conf" "$units/xray.service.d/"
+install -m 0600 "$repo/docs/"{ADMIN,USER_GUIDE,TRAFFIC}.md /etc/proxy/
+for f in "${names[@]}"; do mv -fT -- "$staging/$f" "$dest/$f"; done
+systemctl daemon-reload
+echo '已安装，尚未启用。请按 docs/TRAFFIC.md 继续。'

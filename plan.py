@@ -35,9 +35,9 @@ def load(path):
         raise SystemExit("IPv4 格式错误")
     require(isinstance(addr, str) and ip.is_global and not ip.is_multicast, "请输入公网 IPv4")
     ports = [data[k] for k in ("ssh_port", "reality_port", "origin_port")]
-    require(all(type(p) is int and 1 <= p <= 65535 and p != 2019 for p in ports)
+    require(all(type(p) is int and 1 <= p <= 65535 and p not in (2019, 61085) for p in ports)
             and len(set(ports)) == 3 and ports[1] >= 1024 and ports[2] >= 1024,
-            "端口必须互异，避开 2019，代理及回源端口须在 1024–65535")
+            "端口必须互异，避开 2019 和 61085，代理及回源端口须在 1024–65535")
     users = data["users"]
     require(isinstance(users, list) and users and all(isinstance(u, str) and
             re.fullmatch(r"[a-z][a-z0-9_-]{0,31}", u) for u in users)

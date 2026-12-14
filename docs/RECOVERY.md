@@ -28,5 +28,6 @@ bash bootstrap.sh --resume /etc/relay-install/plan.json
 
 - 已有 state.json 时禁止重新开始基础安装。先检查原安装来源和名单。仅证书缺失时继续安装证书，再执行 proxyctl apply 和 update-rules。
 - apply 中断时检查 /etc/proxy/backup，保留原文件。注意 proxyctl 的下一次调用可能自动恢复未完成事务，须按变更操作授权。确认恢复结果后再决定是否重新 apply。
+- 已发布但流量管理未就绪时，先读[流量手册](TRAFFIC.md)。保留账本、启用标记和私有备份，确认 61085 仅本机使用。处理端口或磁盘问题后再继续 traffic-init 和监控启用步骤。
 - 仅规则失败时重试 update-rules。仅 Cloudflare 未通时修正对应记录，无需重新生成用户。发布完成后按 [验收表](ACCEPTANCE.md) 操作。
 - 没有可信记录且存在旧部署、系统状态不明或 SSH 失联时停止写入。通过提供商控制台检查原始快照。征得授权后才可整机恢复，另行恢复云端 DNS 和防火墙。

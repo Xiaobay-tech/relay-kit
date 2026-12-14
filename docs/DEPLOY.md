@@ -50,7 +50,7 @@ test -e /etc/relay-install/plan.json || install -m 0600 plan.example.json /etc/r
 | title / node | 订阅标题和节点名称，各 1–48 个字符。可用中英文、数字、空格、点、下划线和短横线 |
 | users | 非空数组，长度就是正式用户数。唯一，1–32 位，小写字母开头，后续允许小写字母、数字、下划线和短横线。无需填写内部账号 |
 
-端口用 JSON 整数，三者互异，避开 2019，节点和回源使用 1024–65535。源站监听与公网端口须一致。执行 `python3 plan.py /etc/relay-install/plan.json` 只检查格式。需要核对目标时，将下面的变量改为计划值。
+端口用 JSON 整数，三者互异，避开 2019 和 61085，节点和回源使用 1024–65535。源站监听与公网端口须一致。执行 `python3 plan.py /etc/relay-install/plan.json` 只检查格式。需要核对目标时，将下面的变量改为计划值。
 
 ```bash
 SNI=www.amazon.com
@@ -90,9 +90,12 @@ install -m 0600 /etc/relay-install/origin.pem /etc/proxy/certs/origin.pem
 install -m 0600 /etc/relay-install/origin.key /etc/proxy/certs/origin.key
 proxyctl apply
 update-rules
+proxyctl traffic-init
+systemctl enable --now proxy-traffic.service
+proxyctl users
 ```
 
-init 创建服务器密钥及内部账号。apply 读取正式名单，检查证书和候选配置，发布订阅并管理服务。update-rules 拉取规则。证书副本按管理员的密钥保管策略处理，运行时主副本保留在 /etc/proxy/certs。
+init 创建服务器密钥及内部账号。apply 读取正式名单，检查证书和候选配置，发布订阅并管理服务。update-rules 拉取规则。traffic-init 首次启用会重启 Xray，管理接口只监听本机 TCP 61085，不得放行公网。等待监控首次成功同步后，按[流量手册](TRAFFIC.md)设置月额度。默认不限量，若需断开已有连接，另行确认是否接受开发版内核。证书副本按管理员的密钥保管策略处理，运行时主副本保留在 /etc/proxy/certs。
 
 ## 5. 分层验收
 
@@ -102,6 +105,7 @@ init 创建服务器密钥及内部账号。apply 读取正式名单，检查证
 | --- | --- |
 | 管理 | 第二个 IPv4 SSH 会话可独立连接，原会话仍保留 |
 | 服务 | `proxyctl status` 显示 xray 和 caddy active，端口与计划一致 |
+| 流量 | `proxyctl status` 最近采集正常，`proxyctl users` 名单与月额度正确 |
 | 定时器 | `systemctl list-timers --all 'proxy-*'` 有自检、规则和回源 IP 三项 |
 | 代理 | `selftest --check-only` 返回 HTTP 204。此项只覆盖服务器自检链路 |
 | 订阅 | 从外部网络访问 `https://真实订阅域名/healthz` 返回 200 和 ok，随机不存在路径返回 404 |

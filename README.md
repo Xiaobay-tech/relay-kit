@@ -23,6 +23,7 @@ Cloudflare 只分发订阅与规则。节点地址就是公网 IPv4，对持有�
 | [AI 操作约定](AGENTS.md) | 提问、权限、停止条件和交付格式 |
 | [部署计划](plan.example.json) | 11 个字段，示例地址不可直接上线 |
 | [分步部署](docs/DEPLOY.md) | 新机、Cloudflare、证书、发布和验收 |
+| [月度流量管理](docs/TRAFFIC.md) | 设置个人月额度、当月追加、查询账单、升级旧部署 |
 | [管理员手册](docs/ADMIN.md) | 用户、更新、备份、迁移和排障 |
 | [用户手册](docs/USER_GUIDE.md) | 三种客户端如何导入 |
 
@@ -33,11 +34,23 @@ Cloudflare 只分发订阅与规则。节点地址就是公网 IPv4，对持有�
 3. 中断时先查 [阶段恢复](docs/RECOVERY.md) 和 [排障](docs/TROUBLESHOOTING.md)。仅限记录匹配且尚未初始化的同一次安装可使用 `--resume`。
 4. 按 [验收手册](docs/ACCEPTANCE.md) 运行本地配置比较并单独核对服务和客户端。[参考模板](reference/) 使用占位符，禁止部署为实际配置。
 
+## 按用户管理每月流量
+
+完成[部署和启用](docs/DEPLOY.md)后，运行 `proxyctl users` 查看用量。账号永久有效，初始不限量。以已有用户 alice 为例：
+
+```bash
+proxyctl quota alice 100G
+proxyctl topup alice 20G
+proxyctl info alice
+```
+
+以上命令设置每月 100 GB，再给本月追加 20 GB。上传和下载合并计量，每月北京时间 1 日自动重置。约每 5 秒结算一次，可能超额。标准内核阻止新认证，若需耗尽后断开已有连接，请阅读[版本选择及升级说明](docs/TRAFFIC.md#长连接与版本选择)。旧部署请按[升级步骤](docs/TRAFFIC.md#从上一版升级)操作。
+
 ## 适用边界
 
 使用 IPv4、systemd、可配置防火墙与 BBR 的专用虚拟机。安装会接管 nftables、关闭 IPv6 和 IP 转发、配置安全更新及定时任务。共享主机、Docker 宿主、已有业务、仅 IPv6 或只有密码登录的主机请勿直接安装。请先阅读部署手册中的变更清单。
 
-本版含自动维护及配置回滚，不含计费、配额、限速、到期停用或网页面板。版本锁定见 [bootstrap.sh](bootstrap.sh)，上游可用性需要在部署时确认。通用化版本尚未在全新 VPS 上完成端到端实测。
+本版支持用户月流量配额、自动维护和配置回滚，不提供收费、限速、到期停用或网页面板。版本锁定见 [bootstrap.sh](bootstrap.sh)，上游可用性需要在部署时确认。通用化版本尚未在全新 VPS 上完成端到端实测。
 
 ## 开源范围
 
