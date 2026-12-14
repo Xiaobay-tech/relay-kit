@@ -38,6 +38,13 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 python3 -I "$repo/plan.py" "$2" "$tmp"
 read -r SSH_PORT REALITY_PORT ORIGIN_PORT < "$tmp/ports"
+read -r variant < "$tmp/xray_variant"
+if [[ $variant == disconnect ]]; then
+    [[ $(uname -m) == x86_64 ]] || die '默认断流内核仅支持 amd64。其他平台请明确选择 stable。'
+    command -v runuser >/dev/null || die '需要 util-linux 的 runuser'
+    id nobody >/dev/null || die '缺少非特权构建账号 nobody'
+    echo '将下载 Go 工具链并编译固定提交的 Xray 开发版。失败时停止，不会降级。'
+fi
 checkpoint=/var/lib/relay-kit-bootstrap
 progress=0
 fingerprint=$(
@@ -45,10 +52,10 @@ fingerprint=$(
     sha256sum /etc/machine-id bootstrap.sh plan.py bin/{preflight,audit-config} \
         reference/{xray.example.json,Caddyfile.example,nftables.example.conf} \
         reference/{clash.example.yaml,stash.example.yaml,shadowrocket.example.txt} \
-        bin/{proxyctl,proxy_render.py,selftest,update-rules,update-cf-ips,traffic.py,traffic-monitor,upgrade-xray-disconnect} \
+        bin/{proxyctl,proxy_render.py,selftest,update-rules,update-cf-ips,traffic.py,xray_build.py,traffic-monitor,upgrade-xray-disconnect} \
         systemd/{proxy-traffic.service,30-traffic-accounting.conf} docs/{ADMIN,USER_GUIDE,TRAFFIC}.md
     cd "$tmp"
-    sha256sum ports site.json deployment.json users.txt
+    sha256sum ports xray_variant site.json deployment.json users.txt
 )
 identity=$(printf '%s' "$fingerprint" | sha256sum | cut -d' ' -f1)
 mark() {
@@ -72,7 +79,7 @@ if [[ $mode == --resume ]]; then
         fi
     done
     if (( progress >= 1 )); then
-        for name in proxyctl proxy_render.py selftest update-rules update-cf-ips traffic.py traffic-monitor upgrade-xray-disconnect; do
+        for name in proxyctl proxy_render.py selftest update-rules update-cf-ips traffic.py xray_build.py traffic-monitor upgrade-xray-disconnect; do
             cmp -s "$repo/bin/$name" "/opt/proxy/bin/$name" || die '安装脚本发生变化，停止续装。'
         done
     fi
@@ -134,7 +141,7 @@ if [[ $mode == --install-fresh ]]; then
     mark 0
 fi
 mkdir -p "$tmp/payload/bin" "$tmp/payload/docs"
-for name in proxyctl proxy_render.py selftest update-rules update-cf-ips traffic.py traffic-monitor upgrade-xray-disconnect; do
+for name in proxyctl proxy_render.py selftest update-rules update-cf-ips traffic.py xray_build.py traffic-monitor upgrade-xray-disconnect; do
     cp -- "$repo/bin/$name" "$tmp/payload/bin/"
 done
 cp -- "$repo/docs/"{ADMIN,USER_GUIDE,TRAFFIC}.md "$tmp/payload/docs/"
@@ -336,8 +343,9 @@ version_xray() { [[ -x /usr/local/bin/xray ]] && /usr/local/bin/xray version | a
 version_caddy() { dpkg-query -W -f='${db:Status-Status} ${Version}\n' caddy 2>/dev/null | awk '$1=="installed" {print $2}'; }
 xconfig=/usr/local/etc/xray/config.json
 cconfig=/etc/caddy/Caddyfile
+build_info() { python3 -I "$repo/bin/xray_build.py" "$@"; }
 if (( progress >= 5 )); then
-    [[ $(version_xray || :) == "$XRAY_VERSION" ]] || die 'Xray 已完成阶段发生变化'
+    build_info --check "$variant" || die 'Xray 已完成阶段发生变化'
 fi
 if (( progress >= 6 )); then
     [[ $(version_caddy || :) == "$CADDY_VERSION" ]] || die 'Caddy 已完成阶段发生变化'
@@ -364,6 +372,10 @@ if [[ $(version_xray || :) != "$XRAY_VERSION" || ! -s /usr/local/share/xray/geoi
 fi
 [[ $(version_xray) == "$XRAY_VERSION" && -s /usr/local/share/xray/geoip.dat && -s /usr/local/share/xray/geosite.dat ]] || die 'Xray 版本或地理数据不完整。'
 
+if [[ $variant == disconnect ]] && ! build_info --check disconnect 2>/dev/null; then
+    bash "$repo/bin/upgrade-xray-disconnect" --install-fresh
+fi
+build_info --check "$variant" || die '内核与计划不符，禁止继续发布'
 mark 5
 fi
 if (( progress < 6 )); then
@@ -400,7 +412,7 @@ for dir in /srv/sub /srv/sub/s /srv/sub/r; do
     [[ -d $dir ]] || install -d -m 0755 "$dir"
 done
 write /etc/proxy/VERSIONS 0600 <<VERSIONS
-Xray $XRAY_VERSION
+Xray $XRAY_VERSION $variant
 Caddy v$CADDY_VERSION
 VERSIONS
 

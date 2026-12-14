@@ -1,20 +1,30 @@
 #!/bin/bash
-# Manual maintenance only. Never invoked by systemd or proxyctl.
+# Fresh installs have no live config yet. Existing deployments use the guarded switch.
 set -euo pipefail
 umask 077
-[[ $EUID == 0 && $(uname -m) == x86_64 && ${1:-} == --build-and-activate ]] || {
-    echo "需要 root 和 --build-and-activate 参数，切换时会短暂重启 Xray。" >&2
+[[ $EUID == 0 && $(uname -m) == x86_64 && $# == 1 && $1 =~ ^--(install-fresh|build-and-activate)$ ]] || {
+    echo "需要 root 和 amd64。已有部署使用 --build-and-activate，首次安装由 bootstrap 调用。" >&2
     exit 2
 }
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-rev=760df396ed580adedde39b63721a9506c79414a4
+mode=$1
+helper=$(dirname "$(readlink -f -- "$0")")/xray_build.py
+rev=$(python3 -I "$helper" --revision)
 exec 8>/run/lock/relay-xray-build.lock
 flock -n 8 || exit 1
 bin=/usr/local/bin/xray
 cfg=/usr/local/etc/xray/config.json
-[[ -f $bin && ! -L $bin && -f /var/lib/proxy/traffic.enabled ]]
-systemctl is-active --quiet proxy-traffic
-systemctl is-active --quiet xray
+ready() {
+    [[ -f $bin && ! -L $bin && ! -e /etc/proxy/backup/.pending ]] || return 1
+    if [[ $mode == --install-fresh ]]; then
+        [[ ! -e /etc/proxy/state.json && ! -e $cfg && ! -e /var/lib/proxy/traffic.enabled ]] || return 1
+        [[ $(systemctl show xray -p ActiveState --value) == inactive ]]
+    else
+        [[ -f /var/lib/proxy/traffic.enabled ]] && systemctl is-active --quiet proxy-traffic &&
+            systemctl is-active --quiet xray
+    fi
+}
+ready || { echo '现场状态与切换模式不符，停止。' >&2; exit 1; }
 tmp=$(mktemp -d /var/tmp/relay-build-XXXXXXXX)
 trap 'rm -rf -- "$tmp"' EXIT
 src=$tmp/xray-src.tgz
@@ -38,12 +48,15 @@ cd /
 stage=$(mktemp /usr/local/bin/.xray-upgrade-XXXXXXXX)
 trap 'rm -rf -- "$tmp"; rm -f -- "$stage"' EXIT
 install -o root -g root -m 0755 "$tmp/out/xray" "$stage"
-"$stage" version | grep -F "$rev"
+python3 -I "$helper" --check disconnect "$stage"
 exec 9>>/run/lock/proxyctl.lock
 flock -x 9
-[[ ! -e /etc/proxy/backup/.pending && -f /var/lib/proxy/traffic.enabled ]]
-systemctl is-active --quiet proxy-traffic
-systemctl is-active --quiet xray
+ready || { echo '编译期间现场状态变化，停止。' >&2; exit 1; }
+if [[ $mode == --install-fresh ]]; then
+    mv -fT "$stage" "$bin"
+    echo "已安装支持断流的 Xray $rev，等待首次发布。"
+    exit 0
+fi
 XRAY_LOCATION_ASSET=/usr/local/share/xray "$stage" run -test -config "$cfg"
 backup=$(mktemp -d /etc/proxy/backup/xray-before-disconnect-XXXXXXXX)
 cp -p "$bin" "$backup/xray"
@@ -63,6 +76,7 @@ mv -fT "$stage" "$bin"
 systemctl restart xray
 sleep 3
 systemctl is-active --quiet xray
+python3 -I "$helper" --running disconnect
 python3 -B -c 'import json,traffic; traffic.sample(); traffic.reconcile(json.load(open("/usr/local/etc/xray/config.json")))'
 trap - ERR INT TERM
 echo "已切换至上游提交 $rev，请按用户验证长连接断开。"

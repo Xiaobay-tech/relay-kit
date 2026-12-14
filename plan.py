@@ -21,7 +21,10 @@ def hostname(value):
 def load(path):
     data = json.loads(Path(path).read_text(encoding="utf8"), object_pairs_hook=unique)
     keys = set("domain sub_host vps_ip ssh_port reality_port origin_port reality_sni reality_dest title node users".split())
-    require(isinstance(data, dict) and set(data) == keys, "请严格使用 plan.example.json 的字段")
+    require(isinstance(data, dict), "计划须为 JSON 对象")
+    data.setdefault("xray_variant", "disconnect")
+    require(set(data) == keys | {"xray_variant"}, "请严格使用 plan.example.json 的字段")
+    require(data["xray_variant"] in ("disconnect", "stable"), "xray_variant 仅支持 disconnect 或 stable")
     for k in ("domain", "sub_host", "reality_sni"):
         require(hostname(data[k]), k + " 应为小写完整域名")
     require(data["sub_host"].endswith("." + data["domain"]) and
@@ -52,10 +55,12 @@ def load(path):
 if __name__ == "__main__":
     require(len(sys.argv) in (2, 3), "python3 plan.py PLAN [私有暂存目录]")
     plan = load(sys.argv[1])
+    print("Xray 计划内核", plan["xray_variant"])
     if len(sys.argv) == 2:
         print(f"参数格式通过，共 {len(plan['users'])} 位用户。尚未检查网络和主机。")
     else:
         out = Path(sys.argv[2])
+        (out / "xray_variant").write_text(plan.pop("xray_variant") + "\n")
         (out / "users.txt").write_text("\n".join(plan.pop("users")) + "\n")
         (out / "ports").write_text(" ".join(str(plan[k]) for k in ("ssh_port", "reality_port", "origin_port")) + "\n")
         settings = {k: plan.pop(k) for k in ("origin_port", "title", "node", "ssh_port")}

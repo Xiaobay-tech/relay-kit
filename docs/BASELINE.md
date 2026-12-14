@@ -9,12 +9,12 @@
 | 主机 | Debian 12、systemd、IPv4，BBR + fq，禁用 IPv6 和转发。无 swap 时新建 1 GiB，有则保留。chrony 对时，journald 上限 200M，安全更新不自动重启 |
 | 管理 | 现用 SSH 端口及登录策略，root 公钥可用，Fail2ban 保护该端口。仅当用户明确要求时调整 SSH。私有计划和凭据限管理员读取 |
 | 网络 | nftables 默认丢弃入站和转发，允许回环、已建立连接、IPv4 ICMP、SSH、节点 TCP。订阅源站端口只限 Cloudflare IPv4。出站允许。外部订阅 HTTPS 443 |
-| 服务 | Xray v26.11.9、Caddy v2.11.9，各自以非 root 账号运行，开机启用，Restart=always，RestartSec=3，LimitNOFILE=1048576 |
+| 服务 | Xray v26.11.9（默认 disconnect 提交 760df39，可选 stable 提交 676eaf6）、Caddy v2.11.9，各自以非 root 账号运行，开机启用，Restart=always，RestartSec=3，LimitNOFILE=1048576 |
 | 节点 | 单个 VLESS 入站，0.0.0.0，raw TCP、REALITY、Vision、xver 0、show false、decryption none。HTTP/TLS/QUIC 嗅探仅用于路由。warning，关闭访问日志 |
 | 出口 | DNS 为 1.1.1.1 和 8.8.8.8，DNS 和 freedom 均 UseIPv4。IPOnDemand，blackhole 阻断 geoip:private 和 bittorrent |
 | Caddy | HTTP/1.1 与 HTTP/2，自管源站证书，关闭自动 HTTPS 和配置持久化。健康页 200，未知路径 404。订阅 no-store，更新间隔 24 小时，规则缓存 3600 秒 |
 | 用户 | N 个正式账号和一个 _selftest，服务端按代号排序。每人 3 份订阅，内部账号无订阅。每份订阅只含本人的单一节点 |
-| 月度流量 | SQLite 持久化，API 只监听 127.0.0.1:61085，禁用 Freedom splice。约 5 秒采集，东八区每月 1 日重置。仅未暂停且有余额或不限量的用户及自检账号进入 Xray，所有正式账号保留订阅。长连接断开须单独选择支持的内核并实测 |
+| 月度流量 | SQLite 持久化，API 只监听 127.0.0.1:61085，禁用 Freedom splice。约 5 秒采集，东八区每月 1 日重置。仅未暂停且有余额或不限量的用户及自检账号进入 Xray，所有正式账号保留订阅。默认断开已有连接，正式版仅阻止新认证。断流效果须实测 |
 | 维护 | 开机后 5 分钟起每 5 分钟自检，故障恢复有 30 分钟冷却。规则和 Cloudflare 地址分别从 UTC 20:00、21:00 起随机延迟最多 30 分钟，停机补跑 |
 
 ## 客户端基准

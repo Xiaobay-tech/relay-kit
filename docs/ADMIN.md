@@ -44,7 +44,7 @@
 
 1. `proxyctl backup` 将 /etc/proxy 主副本打包到 /root，排除历史 backup 目录，启用流量管理后还包含 SQLite 一致性副本。本机恢复保留当前账本，不回退用量。压缩包含全部身份、订阅令牌、证书私钥，**没有加密**。使用管理员已有加密工具离机保存，单独保存私有计划、/opt/proxy/site.json、仓库版本及 Cloudflare 设置。不要把归档作为公开附件。
 2. 换机时先保留旧机。使用相同版本仓库、相同域名、节点与回源端口，在计划中替换新 IP 和实际 SSH 口。完成部署手册第 1 至 3 节的准备，暂不切换 DNS。第 4 节只执行基础安装并确认新 SSH 会话。
-3. 将自己的可信备份安全放入新机受限目录，用 `proxyctl restore /绝对路径/备份.tar.gz` 代替新建用户步骤。还原会覆盖主状态并重新下载规则。已有账本的新机不会覆盖本机账本，迁移目标请在 restore 前保持未初始化。接着执行 `proxyctl set-ip 新IPv4`、`proxyctl traffic-init` 和 `systemctl enable --now proxy-traffic.service`。若旧机使用了开发内核，按[流量手册](TRAFFIC.md)恢复相同版本并复测长连接。核对监听端口、证书、用户数和防火墙后切换 DNS，按部署手册第 5 节验收，提醒客户端更新订阅。
+3. 将自己的可信备份安全放入新机受限目录，用 `proxyctl restore /绝对路径/备份.tar.gz` 代替新建用户步骤。还原会覆盖主状态并重新下载规则。已有账本的新机不会覆盖本机账本，迁移目标请在 restore 前保持未初始化。接着执行 `proxyctl set-ip 新IPv4`、`proxyctl traffic-init` 和 `systemctl enable --now proxy-traffic.service`。检查实际提交号与计划一致，使用默认断流内核时复测已有连接。核对监听端口、证书、用户数和防火墙后切换 DNS，按部署手册第 5 节验收，提醒客户端更新订阅。
 4. 切换失败时恢复原 DNS 和回源规则，保留旧机直至客户端确认可用。**基础安装失败**时，保留 SSH 会话，按 [阶段恢复](RECOVERY.md) 判断能否续装。无法安全恢复时再考虑安装前整机快照。应用 rollback 不覆盖系统软件包、SSH、防火墙或 Cloudflare。整机还原会覆盖快照后其他改动，获得授权再执行。
 
 ## 按现象排查

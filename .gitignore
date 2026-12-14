@@ -29,6 +29,8 @@
 !/tests/test_traffic.py
 !/bin/install-traffic
 !/bin/traffic.py
+!/bin/xray_build.py
+!/tests/test_xray_build.py
 !/bin/traffic-monitor
 !/bin/upgrade-xray-disconnect
 !/docs/TRAFFIC.md

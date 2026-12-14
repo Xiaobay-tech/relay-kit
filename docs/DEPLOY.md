@@ -22,9 +22,9 @@ if command -v iptables-save >/dev/null; then iptables-save; fi
 systemctl list-units --type=service --state=running
 ```
 
-确认 UID 为 0，SSH_CONNECTION 第四列是 SSH 服务实际端口。缺基础工具时在已授权的空机上用 Debian APT 安装 python3、iproute2、util-linux、openssh-client。确认可访问 Debian 软件源、GitHub Releases、raw.githubusercontent.com、GitHub API、Cloudsmith、Cloudflare、NTP 和 REALITY 目标。核对 bootstrap.sh 的版本在上游仍可用，签名或校验值不符时停止。
+确认 UID 为 0，SSH_CONNECTION 第四列是 SSH 服务实际端口。缺基础工具时在已授权的空机上用 Debian APT 安装 python3、iproute2、util-linux、openssh-client。确认可访问 Debian 软件源、GitHub Releases、raw.githubusercontent.com、GitHub API、Cloudsmith、Cloudflare、NTP 和 REALITY 目标。默认断流内核还需 amd64、runuser、可执行的 /var/tmp、编译空间，以及访问 codeload.github.com、go.dev、Go 模块和校验服务的网络。核对 bootstrap.sh 的版本在上游仍可用，签名或校验值不符时停止。
 
-**系统变更**　安装器会写 /etc/nftables.conf，默认拒绝外部入站和转发，只保留回环、已建立连接、IPv4 ICMP、SSH、节点及 Cloudflare IPv4 回源。它会关闭 IPv6 和 IP 转发，设置 BBR/fq、chrony、Fail2ban、安全更新、日志上限，没 swap 时创建 1 GiB swap，安装 Xray 和固定版本 Caddy 并启用定时器。不会配置 SSH 口令或改变 SSH 端口。
+**系统变更**　安装器会写 /etc/nftables.conf，默认拒绝外部入站和转发，只保留回环、已建立连接、IPv4 ICMP、SSH、节点及 Cloudflare IPv4 回源。它会关闭 IPv6 和 IP 转发，设置 BBR/fq、chrony、Fail2ban、安全更新、日志上限，没 swap 时创建 1 GiB swap，安装 Xray 和固定版本 Caddy，默认在首次发布前编译并安装支持按用户断流的开发版 Xray 并启用定时器。不会配置 SSH 口令或改变 SSH 端口。
 
 有现存业务、容器、额外防火墙规则、依赖 IPv6 的管理链路、端口转发不一致、无法使用 BBR 或 swap 时停止。先做整机快照并记录编号。安装器只对部分冲突做自动判断，不能代替人工清点。
 
@@ -44,6 +44,7 @@ test -e /etc/relay-install/plan.json || install -m 0600 plan.example.json /etc/r
 | domain / sub_host | Cloudflare 区域和专用子域名。小写，国际化域名用 Punycode。不要填协议或路径 |
 | vps_ip | 实际公网 IPv4。三个示例保留域名及文档 IP 会被拒绝 |
 | ssh_port | 现有 SSH 监听端口。若要改 SSH，先单独完成迁移并确认新连接 |
+| xray_variant | 默认 disconnect，使用固定开发提交 760df39。选择 stable 使用正式版 676eaf6，只拒绝新认证。安装失败不会自动换版本 |
 | reality_port | 节点 TCP 端口，客户端直接连接。示例 24443 |
 | origin_port | Caddy 的 HTTPS 回源端口，示例 8443。Cloudflare 规则必须同步 |
 | reality_sni / reality_dest | 示例为 www.amazon.com 和 www.amazon.com:443。优先选择相同主机，确认目标证书覆盖 SNI，支持 TLS 1.3 与 h2 |
@@ -95,7 +96,7 @@ systemctl enable --now proxy-traffic.service
 proxyctl users
 ```
 
-init 创建服务器密钥及内部账号。apply 读取正式名单，检查证书和候选配置，发布订阅并管理服务。update-rules 拉取规则。traffic-init 首次启用会重启 Xray，管理接口只监听本机 TCP 61085，不得放行公网。等待监控首次成功同步后，按[流量手册](TRAFFIC.md)设置月额度。默认不限量，若需断开已有连接，另行确认是否接受开发版内核。证书副本按管理员的密钥保管策略处理，运行时主副本保留在 /etc/proxy/certs。
+init 创建服务器密钥及内部账号。apply 读取正式名单，检查证书和候选配置，发布订阅并管理服务。update-rules 拉取规则。traffic-init 首次启用会重启 Xray，管理接口只监听本机 TCP 61085，不得放行公网。等待监控首次成功同步后，按[流量手册](TRAFFIC.md)设置月额度。默认不限量。新机无需额外升级内核，使用 `proxyctl status` 确认运行提交与计划一致。证书副本按管理员的密钥保管策略处理，运行时主副本保留在 /etc/proxy/certs。
 
 ## 5. 分层验收
 
@@ -104,7 +105,7 @@ init 创建服务器密钥及内部账号。apply 读取正式名单，检查证
 | 层次 | 操作和成功条件 |
 | --- | --- |
 | 管理 | 第二个 IPv4 SSH 会话可独立连接，原会话仍保留 |
-| 服务 | `proxyctl status` 显示 xray 和 caddy active，端口与计划一致 |
+| 服务 | `proxyctl status` 显示 xray 和 caddy active，端口与计划一致。核对内核提交、断流能力和 splice 禁用状态 |
 | 流量 | `proxyctl status` 最近采集正常，`proxyctl users` 名单与月额度正确 |
 | 定时器 | `systemctl list-timers --all 'proxy-*'` 有自检、规则和回源 IP 三项 |
 | 代理 | `selftest --check-only` 返回 HTTP 204。此项只覆盖服务器自检链路 |

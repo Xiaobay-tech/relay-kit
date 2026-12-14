@@ -27,6 +27,7 @@ import uuid
 import yaml
 import proxy_render as render
 import traffic
+import xray_build
 
 
 ROOT = Path("/etc/proxy")
@@ -731,14 +732,15 @@ def status():
         monitor_status()
     else:
         print("流量管理未启用")
-    for name in SERVICES:
-        try:
-            out = run([name, "version"], "读取版本").decode(errors="replace")
-            match = re.search(r"(?:^Version:\s*|^Xray\s+|^v)(v?\d+\.\d+\.\d+(?:-[\w.]+)?)", out, re.M | re.I)
-            version = match.group(1) if match else "未知版本"
-        except Failure:
-            version = "未安装"
-        print(name, "active" if active(name) else "inactive", version)
+    print("xray", "active" if active("xray") else "inactive")
+    xray_build.describe()
+    try:
+        out = run(["caddy", "version"], "读取版本").decode(errors="replace")
+        match = re.search(r"^v?(\d+\.\d+\.\d+(?:-[\w.]+)?)", out)
+        version = match.group(1) if match else "未知版本"
+    except Failure:
+        version = "未安装"
+    print("caddy", "active" if active("caddy") else "inactive", version)
     print(run(["ss", "-H", "-lntu"], "读取监听端口").decode().strip())
     results = Path("/var/lib/proxy/selftest.json")
     if results.exists():

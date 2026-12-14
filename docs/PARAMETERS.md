@@ -1,11 +1,12 @@
 # 部署参数与优先级
 
-复制 [模板](../plan.example.json) 到仓库外，保持 11 个字段完整。用户的明确取值优先，真实环境约束与取值冲突时回报冲突。不得根据其他主机推断本机参数。
+复制 [模板](../plan.example.json) 到仓库外，保留 11 个必填字段。旧计划省略 xray_variant 时按 disconnect 处理。用户的明确取值优先，真实环境约束与取值冲突时回报冲突。不得根据其他主机推断本机参数。
 
 | 分类 | 字段 | AI 应做的事 |
 | --- | --- | --- |
 | 必须核对 | vps_ip、ssh_port | 核对公网 IPv4 和当前 SSH 服务端口。模板地址仅用于说明 |
 | 必须询问 | domain、sub_host | 确认 Cloudflare 区域及其专用子域名，不能接管已有站点 |
+| 可选 | xray_variant | 默认 disconnect，编译固定的开发版，仅支持 amd64。stable 保留正式版，耗尽后已建立的连接可能继续传输。更改计划不会切换已有服务 |
 | 可选 | reality_port、origin_port | 默认 24443、8443，均为 TCP，避开 SSH、2019、61085 和已占用端口。外部订阅固定 443 |
 | 可选 | reality_sni、reality_dest | 默认 www.amazon.com 与 www.amazon.com:443。改变任一项均须确认目标证书覆盖 SNI |
 | 可选 | title、node | 默认「我的专线」「主用线路」。用于订阅标题和设备上的节点名 |

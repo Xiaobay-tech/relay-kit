@@ -87,6 +87,10 @@ def eligible(who):
 
 def audit():
     plan = runpy.run_path(str(ROOT / "plan.py"))["load"](sys.argv[1])
+    build = runpy.run_path(str(ROOT / "bin/xray_build.py"))
+    runtime = build["describe"]()
+    check("运行内核与计划断流能力", lambda: runtime is not None and runtime[0] == plan["xray_variant"])
+    check("Xray 进程实时计量设置", lambda: runtime is not None and runtime[1])
     state = json.loads(read(MASTER / "state.json"))
     who = set(plan["users"])
     users = state["users"]
@@ -159,7 +163,7 @@ def audit():
         file = directory / asset
         check("规则资产 " + asset, lambda: file.is_file() and not file.is_symlink() and file.stat().st_size > 0)
     for name in ("proxyctl", "proxy_render.py", "selftest", "update-rules", "update-cf-ips",
-                 "traffic.py", "traffic-monitor", "upgrade-xray-disconnect"):
+                 "traffic.py", "xray_build.py", "traffic-monitor", "upgrade-xray-disconnect"):
         check("已安装脚本 " + name, lambda: read(ROOT / "bin" / name) == read(Path("/opt/proxy/bin") / name))
     for key, wanted in {"net.core.default_qdisc":"fq", "net.ipv4.tcp_congestion_control":"bbr",
                         "net.ipv4.ip_forward":"0", "net.ipv6.conf.all.disable_ipv6":"1",
